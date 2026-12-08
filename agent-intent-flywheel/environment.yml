@@ -1,0 +1,11 @@
+# Agent Flywheel conda environment: app, deploy scripts, and Node for building the web app.
+#   conda env create -f environment.yml && conda activate agent-flywheel
+name: agent-flywheel
+channels:
+  - conda-forge
+dependencies:
+  - python>=3.11
+  - nodejs>=20
+  - pip
+  - pip:
+      - -r requirements.txt

@@ -1,0 +1,229 @@
+-- 07 Escalation: production failures -> drafted eval rows -> human approval -> new eval dataset version.
+-- Only FROZEN judges ({{fw}}.V_FROZEN_SCORES) may mark a trace low-band; feedback and rephrases add to failure lift.
+-- Many-to-many safe: a trace counts once per concept it maps to (DISTINCT request per concept), never once overall.
+-- Cluster = (concept, worst frozen metric). One open queue item per cluster; representative = worst-scored trace.
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+
+MERGE INTO {{fw}}.SETTINGS t USING (
+    SELECT KEY, PARSE_JSON(VALUE_JSON) AS VALUE, NOTE FROM VALUES
+      ('low_coverage_ratio', '0.5', 'Eval share / prod share below this = under-covered concept'),
+      ('escalate_min_traces', '2', 'Minimum prod traces on a concept before it can escalate'),
+      ('escalate_max_items', '5', 'Max new queue items per PROPOSE call')
+    AS v(KEY, VALUE_JSON, NOTE)
+) s ON t.AGENT_ID = '*' AND t.KEY = s.KEY
+WHEN NOT MATCHED THEN INSERT (AGENT_ID, KEY, VALUE, NOTE) VALUES ('*', s.KEY, s.VALUE, s.NOTE);
+
+CREATE TABLE IF NOT EXISTS {{fw}}.QUEUE (
+    AGENT_ID        STRING NOT NULL,
+    ESCALATION_ID   STRING NOT NULL DEFAULT UUID_STRING(),
+    CONCEPT_ID      STRING NOT NULL,
+    CLUSTER_KEY     STRING NOT NULL,       -- '<concept_id>|<metric>'
+    REQUEST_ID      STRING NOT NULL,       -- representative production trace
+    MEMBER_REQUESTS ARRAY,                 -- other failing traces in the cluster (ids only)
+    REASON          VARIANT,               -- low_band_rate, lift, coverage ratio, worst metric, judge reasons
+    DRAFT           VARIANT,               -- {{fw}}.DRAFT_ROW output (question, asof, sql, rows, ground_truth); editable in app
+    STATUS          STRING DEFAULT 'proposed', -- proposed | approved | rejected | draft_failed
+    QUESTION_ID     STRING,
+    DATASET_VERSION NUMBER,
+    REVIEWER        STRING,
+    REVIEW_NOTE     STRING,
+    CREATED_AT      TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    REVIEWED_AT     TIMESTAMP_LTZ,
+    PRIMARY KEY (AGENT_ID, ESCALATION_ID)
+);
+
+CREATE TABLE IF NOT EXISTS {{fw}}.LINEAGE (
+    AGENT_ID        STRING NOT NULL,
+    REQUEST_ID      STRING NOT NULL,       -- production trace
+    ESCALATION_ID   STRING NOT NULL,
+    QUESTION_ID     STRING NOT NULL,
+    ROW_ID          STRING,
+    DATASET_VERSION NUMBER,
+    CONCEPT_ID      STRING,
+    CREATED_AT      TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, REQUEST_ID, ESCALATION_ID)
+);
+
+-- Per production trace: failure signals (ids + flags only).
+CREATE OR REPLACE VIEW {{fw}}.V_TRACE_SIGNALS AS
+WITH s AS (SELECT AGENT_ID, KEY, VALUE FROM {{fw}}.V_SETTINGS),
+fz AS (
+    SELECT AGENT_ID, REQUEST_ID, MIN(SCORE) AS MIN_FROZEN, AVG(SCORE) AS AVG_FROZEN,
+           MIN_BY(METRIC, SCORE) AS WORST_METRIC, MIN_BY(REASON, SCORE) AS WORST_REASON, COUNT(*) AS N_FROZEN
+    FROM {{fw}}.V_FROZEN_SCORES GROUP BY 1, 2
+), rp AS (
+    SELECT r.AGENT_ID, r.REQUEST_ID FROM {{fw}}.V_REPHRASES r
+    JOIN s w ON w.AGENT_ID = r.AGENT_ID AND w.KEY = 'rephrase_window_sec'
+    JOIN s m ON m.AGENT_ID = r.AGENT_ID AND m.KEY = 'rephrase_similarity'
+    WHERE r.GAP_SEC <= w.VALUE::NUMBER AND r.SIMILARITY >= m.VALUE::NUMBER
+    GROUP BY 1, 2
+), fb AS (
+    SELECT AGENT_ID, REQUEST_ID, BOOLOR_AGG(NOT POSITIVE) AS THUMBS_DOWN FROM {{fw}}.V_FEEDBACK GROUP BY 1, 2
+)
+SELECT t.AGENT_ID, t.REQUEST_ID, t.START_TS, t.ALIAS,
+       fz.N_FROZEN, fz.MIN_FROZEN, fz.AVG_FROZEN, fz.WORST_METRIC, fz.WORST_REASON,
+       COALESCE(fz.MIN_FROZEN <= lb.VALUE::FLOAT, FALSE) AS IS_LOW_BAND,
+       rp.REQUEST_ID IS NOT NULL                          AS IS_REPHRASED,
+       COALESCE(fb.THUMBS_DOWN, FALSE)                    AS IS_THUMBS_DOWN,
+       (COALESCE(fz.MIN_FROZEN <= lb.VALUE::FLOAT, FALSE) OR rp.REQUEST_ID IS NOT NULL OR COALESCE(fb.THUMBS_DOWN, FALSE)) AS IS_FAILURE
+FROM {{fw}}.V_TRACES t
+JOIN s lb ON lb.AGENT_ID = t.AGENT_ID AND lb.KEY = 'low_band_threshold'
+LEFT JOIN fz ON fz.AGENT_ID = t.AGENT_ID AND fz.REQUEST_ID = t.REQUEST_ID
+LEFT JOIN rp ON rp.AGENT_ID = t.AGENT_ID AND rp.REQUEST_ID = t.REQUEST_ID
+LEFT JOIN fb ON fb.AGENT_ID = t.AGENT_ID AND fb.REQUEST_ID = t.REQUEST_ID
+WHERE t.SOURCE = 'PROD';
+
+-- {{fw}}.V_CONCEPT_HEALTH and {{fw}}.V_CANDIDATES read EVAL tables, so they are defined at the end of
+-- 07b_eval_datasets (deploy runs 07_ before 07b_). The procs below resolve them at call time.
+
+-- Proposes up to MAX_ITEMS new queue items (one per open cluster) with a drafted literal-ground-truth eval row.
+CREATE OR REPLACE PROCEDURE {{fw}}.PROPOSE(AGENT_ID STRING, MAX_ITEMS NUMBER DEFAULT NULL)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json
+
+def as_obj(v):
+    return json.loads(v) if isinstance(v, str) else v
+
+def run(session, agent_id, max_items):
+    session.sql("USE DATABASE {{db}}").collect()
+    frozen = session.sql("SELECT COUNT(*) FROM {{fw}}.JUDGE_VERSIONS WHERE AGENT_ID = ? AND STATUS = 'FROZEN'",
+                         params=[agent_id]).collect()[0][0]
+    if not frozen:
+        return {"proposed": 0, "note": "no FROZEN judges yet: calibrate ({{fw}}.CALIBRATE) before escalating"}
+    if max_items is None:
+        r = session.sql("SELECT VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ? AND KEY = 'escalate_max_items'",
+                        params=[agent_id]).collect()
+        max_items = int(json.loads(r[0][0])) if r else 5
+    # Representative per (concept, worst metric) cluster that has no open/approved queue item.
+    reps = session.sql("""
+        WITH members AS (
+            SELECT c.AGENT_ID, c.CONCEPT_ID, sg.WORST_METRIC, sg.REQUEST_ID, sg.AVG_FROZEN, sg.WORST_REASON, sg.START_TS,
+                   c.LOW_BAND_RATE, c.FAILURE_LIFT, c.COVERAGE_RATIO, c.N_TRACES, c.HIGH_LIFT, c.LOW_COVERAGE,
+                   MAX(m.CONFIDENCE) AS CONF
+            FROM {{fw}}.V_CANDIDATES c
+            JOIN {{fw}}.CONCEPT_MAP m ON m.AGENT_ID = c.AGENT_ID AND m.SOURCE = 'TRACE' AND m.CONCEPT_ID = c.CONCEPT_ID
+            JOIN {{fw}}.V_TRACE_SIGNALS sg ON sg.AGENT_ID = m.AGENT_ID AND sg.REQUEST_ID = m.SOURCE_ID AND sg.IS_LOW_BAND
+            WHERE c.AGENT_ID = ?
+            GROUP BY ALL
+        ), clusters AS (
+            SELECT *, CONCEPT_ID || '|' || WORST_METRIC AS CLUSTER_KEY,
+                   ARRAY_AGG(REQUEST_ID) OVER (PARTITION BY CONCEPT_ID, WORST_METRIC) AS MEMBER_REQUESTS
+            FROM members
+        )
+        SELECT * FROM clusters c
+        WHERE NOT EXISTS (SELECT 1 FROM {{fw}}.QUEUE q WHERE q.AGENT_ID = c.AGENT_ID AND q.STATUS IN ('proposed', 'approved')
+                          AND (q.CLUSTER_KEY = c.CLUSTER_KEY OR q.REQUEST_ID = c.REQUEST_ID))
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY CLUSTER_KEY ORDER BY AVG_FROZEN, CONF DESC, START_TS DESC) = 1
+        ORDER BY FAILURE_LIFT DESC NULLS LAST, LOW_BAND_RATE DESC
+        LIMIT ?""", params=[agent_id, int(max_items)]).collect()
+    out = []
+    for r in reps:
+        t = session.sql("""SELECT t.QUESTION, LEFT(t.ANSWER, 3000) AS ANSWER, ti.TOOL_INFO FROM {{fw}}.V_TRACES t
+                           LEFT JOIN {{fw}}.V_TRACE_TOOL_INFO ti ON ti.AGENT_ID = t.AGENT_ID AND ti.REQUEST_ID = t.REQUEST_ID
+                           WHERE t.AGENT_ID = ? AND t.REQUEST_ID = ?""", params=[agent_id, r["REQUEST_ID"]]).collect()[0]
+        judges = session.sql("SELECT LISTAGG(METRIC || '=' || SCORE || ': ' || REASON, '\n') FROM {{fw}}.V_FROZEN_SCORES "
+                             "WHERE AGENT_ID = ? AND REQUEST_ID = ?", params=[agent_id, r["REQUEST_ID"]]).collect()[0][0]
+        ctx = f"Agent answer: {t['ANSWER']}\nTrace:\n{(t['TOOL_INFO'] or '')[:6000]}\nFrozen judge verdicts:\n{judges}"
+        d = as_obj(session.call("{{fw}}.DRAFT_ROW", agent_id, t["QUESTION"], ctx))
+        reason = {"concept": r["CONCEPT_ID"], "worst_metric": r["WORST_METRIC"], "low_band_rate": r["LOW_BAND_RATE"],
+                  "failure_lift": r["FAILURE_LIFT"], "coverage_ratio": r["COVERAGE_RATIO"], "n_traces": r["N_TRACES"],
+                  "high_lift": r["HIGH_LIFT"], "low_coverage": r["LOW_COVERAGE"], "judge_reason": r["WORST_REASON"]}
+        session.sql("""INSERT INTO {{fw}}.QUEUE (AGENT_ID, CONCEPT_ID, CLUSTER_KEY, REQUEST_ID, MEMBER_REQUESTS, REASON, DRAFT, STATUS)
+                       SELECT ?, ?, ?, ?, PARSE_JSON(?), PARSE_JSON(?), PARSE_JSON(?), ?""",
+                    params=[agent_id, r["CONCEPT_ID"], r["CLUSTER_KEY"], r["REQUEST_ID"], r["MEMBER_REQUESTS"],
+                            json.dumps(reason, default=float), json.dumps(d, default=str),
+                            "proposed" if d.get("ok") else "draft_failed"]).collect()
+        out.append({"cluster": r["CLUSTER_KEY"], "request_id": r["REQUEST_ID"], "draft_ok": bool(d.get("ok"))})
+    return {"proposed": len(out), "items": out}
+$$;
+
+-- Approves queue items: each becomes an ESCALATED question, then ONE new dataset version is published for the batch.
+CREATE OR REPLACE PROCEDURE {{fw}}.APPROVE(AGENT_ID STRING, ESCALATION_IDS ARRAY, NOTE STRING DEFAULT NULL)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json, re
+
+def as_obj(v):
+    return json.loads(v) if isinstance(v, str) else v
+
+def run(session, agent_id, escalation_ids, note):
+    session.sql("USE DATABASE {{db}}").collect()
+    rows = session.sql("""SELECT ESCALATION_ID, CONCEPT_ID, REQUEST_ID, DRAFT FROM {{fw}}.QUEUE
+                          WHERE AGENT_ID = ? AND STATUS = 'proposed'
+                            AND ESCALATION_ID IN (SELECT VALUE::STRING FROM TABLE(FLATTEN(PARSE_JSON(?))))""",
+                       params=[agent_id, json.dumps(list(escalation_ids or []))]).collect()
+    if not rows:
+        return {"ok": False, "error": "no proposed queue items with those ids"}
+    qids = []
+    for r in rows:
+        d = as_obj(r["DRAFT"]) or {}
+        if not d.get("ground_truth") or not d.get("question"):
+            continue
+        qid = "esc_" + r["ESCALATION_ID"].replace("-", "")[:12]
+        session.sql("""MERGE INTO {{fw}}.QUESTIONS t USING (
+                SELECT ? AS QID, ? AS AID, ? AS QT, PARSE_JSON(?) AS GT, PARSE_JSON(?) AS REF, ARRAY_CONSTRUCT(?) AS HINTS,
+                       TRY_TO_DATE(?) AS ASOF, PARSE_JSON(?) AS EVIDENCE) s
+            ON t.AGENT_ID = s.AID AND t.QUESTION_ID = s.QID
+            WHEN NOT MATCHED THEN INSERT (AGENT_ID, QUESTION_ID, QUESTION_TEXT, GROUND_TRUTH, ORIGIN, SOURCE_REF, CONCEPT_HINTS,
+                                          ASOF_DATE, EVIDENCE, STATUS)
+            VALUES (s.AID, s.QID, s.QT, s.GT, 'ESCALATED', s.REF, s.HINTS, s.ASOF, s.EVIDENCE, 'active')""",
+            params=[qid, agent_id, d["question"], json.dumps(d["ground_truth"]),
+                    json.dumps({"escalation_id": r["ESCALATION_ID"], "request_id": r["REQUEST_ID"]}), r["CONCEPT_ID"],
+                    d.get("asof_date"), json.dumps({"sql": d.get("sql"), "rows": d.get("rows")}, default=str)]).collect()
+        qids.append((qid, r))
+    if not qids:
+        return {"ok": False, "error": "selected items have no usable draft"}
+    pub = as_obj(session.call("{{fw}}.PUBLISH_VERSION", agent_id, [q for q, _ in qids],
+                              note or f"escalated {len(qids)} production failure(s)", True))
+    if not pub.get("ok"):
+        return {"ok": False, "error": pub.get("error"), "questions": [q for q, _ in qids]}
+    slug = re.sub(r"[^A-Z0-9]+", "_", agent_id.upper()).strip("_")
+    for qid, r in qids:
+        session.sql("""UPDATE {{fw}}.QUEUE SET STATUS = 'approved', QUESTION_ID = ?, DATASET_VERSION = ?, REVIEWER = CURRENT_USER(),
+                       REVIEW_NOTE = NULLIF(?, ''), REVIEWED_AT = CURRENT_TIMESTAMP() WHERE AGENT_ID = ? AND ESCALATION_ID = ?""",
+                    params=[qid, pub["dataset_version"], note or "", agent_id, r["ESCALATION_ID"]]).collect()
+        session.sql("""MERGE INTO {{fw}}.LINEAGE t USING (SELECT ? AS RID, ? AS EID) s
+                       ON t.AGENT_ID = ? AND t.REQUEST_ID = s.RID AND t.ESCALATION_ID = s.EID
+                       WHEN NOT MATCHED THEN INSERT (AGENT_ID, REQUEST_ID, ESCALATION_ID, QUESTION_ID, ROW_ID, DATASET_VERSION, CONCEPT_ID)
+                       VALUES (?, s.RID, s.EID, ?, ?, ?, ?)""",
+                    params=[r["REQUEST_ID"], r["ESCALATION_ID"], agent_id, agent_id, qid, f"{slug}:{qid}",
+                            pub["dataset_version"], r["CONCEPT_ID"]]).collect()
+        session.sql("""INSERT INTO {{fw}}.REVIEWS (AGENT_ID, OBJECT_TYPE, OBJECT_ID, DECISION, COMMENT, PAYLOAD)
+                       SELECT ?, 'ESCALATION', ?, 'APPROVED', NULLIF(?, ''), PARSE_JSON(?)""",
+                    params=[agent_id, r["ESCALATION_ID"], note or "", json.dumps({"question_id": qid,
+                            "dataset_version": pub["dataset_version"]})]).collect()
+    return {"ok": True, "approved": [q for q, _ in qids], **pub}
+$$;
+
+CREATE OR REPLACE PROCEDURE {{fw}}.REJECT(AGENT_ID STRING, ESCALATION_IDS ARRAY, NOTE STRING DEFAULT NULL)
+RETURNS NUMBER
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    n NUMBER;
+BEGIN
+    USE DATABASE {{db}};
+    UPDATE {{fw}}.QUEUE SET STATUS = 'rejected', REVIEWER = CURRENT_USER(), REVIEW_NOTE = :NOTE, REVIEWED_AT = CURRENT_TIMESTAMP()
+     WHERE AGENT_ID = :AGENT_ID AND STATUS IN ('proposed', 'draft_failed') AND ARRAY_CONTAINS(ESCALATION_ID::VARIANT, :ESCALATION_IDS);
+    n := SQLROWCOUNT;
+    INSERT INTO {{fw}}.REVIEWS (AGENT_ID, OBJECT_TYPE, OBJECT_ID, DECISION, COMMENT)
+        SELECT :AGENT_ID, 'ESCALATION', VALUE::STRING, 'REJECTED', :NOTE FROM TABLE(FLATTEN(:ESCALATION_IDS));
+    RETURN :n;
+END;
+$$;

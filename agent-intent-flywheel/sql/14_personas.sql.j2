@@ -1,0 +1,117 @@
+-- 14 Personas: who asked each trace, and which persona / question type / topic each eval-set question represents.
+-- Rendered by scripts/sf.py. Idempotent. All rows keyed by AGENT_ID.
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+
+-- Incremental: traces without a persona row get one. SIM and USER_MAP rows are refreshed every call (they can appear
+-- after the trace); INFERRED rows are only written once, by AI_CLASSIFY over the persona cards, MAX_TRACES per call.
+CREATE OR REPLACE PROCEDURE {{fw}}.ATTRIBUTE_PERSONAS(AGENT_ID STRING, MAX_TRACES NUMBER DEFAULT 300)
+RETURNS VARIANT
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    n_known NUMBER;
+    n_inferred NUMBER;
+    cats ARRAY;
+BEGIN
+    USE DATABASE {{db}};
+    MERGE INTO {{fw}}.TRACE_PERSONA t USING (
+        SELECT REQUEST_ID, PERSONA_ID, METHOD FROM (
+            SELECT s.REQUEST_ID, s.PERSONA_ID, 'SIM' AS METHOD, 0 AS PRI FROM {{fw}}.V_SIM_TRUTH s WHERE s.AGENT_ID = :AGENT_ID
+            UNION ALL
+            SELECT tr.REQUEST_ID, u.PERSONA_ID, 'USER_MAP', 1 FROM {{fw}}.V_TRACES tr
+            JOIN {{fw}}.USER_PERSONAS u ON u.AGENT_ID = tr.AGENT_ID AND UPPER(u.USER_NAME) = UPPER(tr.USER_NAME)
+            WHERE tr.AGENT_ID = :AGENT_ID)
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY REQUEST_ID ORDER BY PRI) = 1
+    ) s ON t.AGENT_ID = :AGENT_ID AND t.REQUEST_ID = s.REQUEST_ID
+    WHEN MATCHED AND (t.METHOD = 'INFERRED' OR t.PERSONA_ID IS DISTINCT FROM s.PERSONA_ID OR t.METHOD <> s.METHOD)
+        THEN UPDATE SET PERSONA_ID = s.PERSONA_ID, METHOD = s.METHOD, UPDATED_AT = CURRENT_TIMESTAMP()
+    WHEN NOT MATCHED THEN INSERT (AGENT_ID, REQUEST_ID, PERSONA_ID, METHOD) VALUES (:AGENT_ID, s.REQUEST_ID, s.PERSONA_ID, s.METHOD);
+    n_known := SQLROWCOUNT;
+
+    SELECT ARRAY_AGG(OBJECT_CONSTRUCT('label', PERSONA_ID,
+               'description', LEFT(NAME || ': ' || COALESCE(DESCRIPTION, '') || ' Vocabulary: ' || COALESCE(ARRAY_TO_STRING(VOCABULARY, ', '), '')
+                   || ' Asks things like: ' || COALESCE(ARRAY_TO_STRING(EXAMPLE_QUESTIONS, ' | '), ''), 700)))
+      INTO :cats FROM {{fw}}.PERSONAS WHERE AGENT_ID = :AGENT_ID AND STATUS <> 'rejected';
+    IF (ARRAY_SIZE(COALESCE(:cats, [])) < 2) THEN
+        RETURN OBJECT_CONSTRUCT('known', :n_known, 'inferred', 0, 'note', 'fewer than 2 personas');
+    END IF;
+    INSERT INTO {{fw}}.TRACE_PERSONA (AGENT_ID, REQUEST_ID, PERSONA_ID, METHOD)
+    SELECT :AGENT_ID, REQUEST_ID,
+           AI_CLASSIFY(LEFT(QUESTION, 2000), :cats, {'task_description': 'Which kind of user most likely asked this question of a data agent?'}):labels[0]::STRING,
+           'INFERRED'
+    FROM (SELECT tr.REQUEST_ID, tr.QUESTION FROM {{fw}}.V_TRACES tr
+          WHERE tr.AGENT_ID = :AGENT_ID AND tr.QUESTION IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM {{fw}}.TRACE_PERSONA p WHERE p.AGENT_ID = tr.AGENT_ID AND p.REQUEST_ID = tr.REQUEST_ID)
+          ORDER BY tr.SOURCE = 'PROD' DESC, tr.START_TS DESC LIMIT :MAX_TRACES);
+    n_inferred := SQLROWCOUNT;
+    -- topic of production questions (eval questions get theirs in {{fw}}.TAG_QUESTIONS)
+    SELECT ARRAY_AGG(OBJECT_CONSTRUCT('label', TOPIC_ID, 'description', LEFT(NAME || ': ' || COALESCE(DESCRIPTION, ''), 300)))
+      INTO :cats FROM {{fw}}.TAXONOMY WHERE AGENT_ID = :AGENT_ID AND STATUS <> 'rejected';
+    IF (ARRAY_SIZE(COALESCE(:cats, [])) >= 2) THEN
+        MERGE INTO {{fw}}.TRACE_PERSONA t USING (
+            SELECT tr.REQUEST_ID,
+                   AI_CLASSIFY(LEFT(tr.QUESTION, 2000), :cats, {'task_description': 'Which topic is this question about?'}):labels[0]::STRING AS TOPIC_ID
+            FROM {{fw}}.TRACE_PERSONA p JOIN {{fw}}.V_TRACES tr ON tr.AGENT_ID = p.AGENT_ID AND tr.REQUEST_ID = p.REQUEST_ID
+            WHERE p.AGENT_ID = :AGENT_ID AND p.TOPIC_ID IS NULL AND tr.SOURCE = 'PROD' AND tr.QUESTION IS NOT NULL
+            LIMIT :MAX_TRACES) s
+        ON t.AGENT_ID = :AGENT_ID AND t.REQUEST_ID = s.REQUEST_ID
+        WHEN MATCHED THEN UPDATE SET TOPIC_ID = s.TOPIC_ID;
+    END IF;
+    RETURN OBJECT_CONSTRUCT('known', :n_known, 'inferred', :n_inferred);
+END;
+$$;
+
+-- Tags each question of the agent's eval set (any version) once: persona, question type (intent_type concept) and
+-- topic ({{fw}}.TAXONOMY), all by AI_CLASSIFY over the agent's own lists. REFRESH = re-tag everything.
+CREATE OR REPLACE PROCEDURE {{fw}}.TAG_QUESTIONS(AGENT_ID STRING, REFRESH BOOLEAN DEFAULT FALSE)
+RETURNS VARIANT
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    pc ARRAY;
+    tc ARRAY;
+    oc ARRAY;
+    n NUMBER;
+BEGIN
+    USE DATABASE {{db}};
+    IF (:REFRESH) THEN
+        DELETE FROM {{fw}}.QUESTION_TAGS WHERE AGENT_ID = :AGENT_ID;
+    END IF;
+    SELECT ARRAY_AGG(OBJECT_CONSTRUCT('label', PERSONA_ID, 'description', LEFT(NAME || ': ' || COALESCE(DESCRIPTION, ''), 400)))
+      INTO :pc FROM {{fw}}.PERSONAS WHERE AGENT_ID = :AGENT_ID AND STATUS <> 'rejected';
+    SELECT ARRAY_AGG(OBJECT_CONSTRUCT('label', CONCEPT_ID, 'description', LEFT(NAME || ': ' || COALESCE(DESCRIPTION, ''), 300)))
+      INTO :tc FROM {{fw}}.CONCEPTS WHERE AGENT_ID = :AGENT_ID AND LAYER = 'intent_type' AND STATUS NOT IN ('retired', 'rejected');
+    SELECT ARRAY_AGG(OBJECT_CONSTRUCT('label', TOPIC_ID, 'description', LEFT(NAME || ': ' || COALESCE(DESCRIPTION, ''), 300)))
+      INTO :oc FROM {{fw}}.TAXONOMY WHERE AGENT_ID = :AGENT_ID AND STATUS <> 'rejected';
+    INSERT INTO {{fw}}.QUESTION_TAGS (AGENT_ID, QUESTION_ID, PERSONA_ID, QUESTION_TYPE, TOPIC_ID, METHOD)
+    SELECT :AGENT_ID, QUESTION_ID,
+           IFF(ARRAY_SIZE(COALESCE(:pc, [])) >= 2, AI_CLASSIFY(Q, :pc, {'task_description': 'Which kind of user most likely asked this question of a data agent?'}):labels[0]::STRING, NULL),
+           IFF(ARRAY_SIZE(COALESCE(:tc, [])) >= 2, AI_CLASSIFY(Q, :tc, {'task_description': 'What kind of question is this?'}):labels[0]::STRING, NULL),
+           IFF(ARRAY_SIZE(COALESCE(:oc, [])) >= 2, AI_CLASSIFY(Q, :oc, {'task_description': 'Which topic is this question about?'}):labels[0]::STRING, NULL),
+           'INFERRED'
+    FROM (SELECT QUESTION_ID, ANY_VALUE(LEFT(INPUT_QUERY, 2000)) AS Q FROM {{fw}}.DATASET_ROWS WHERE AGENT_ID = :AGENT_ID GROUP BY 1) r
+    WHERE NOT EXISTS (SELECT 1 FROM {{fw}}.QUESTION_TAGS t WHERE t.AGENT_ID = :AGENT_ID AND t.QUESTION_ID = r.QUESTION_ID);
+    n := SQLROWCOUNT;
+    RETURN OBJECT_CONSTRUCT('tagged', :n);
+END;
+$$;
+
+-- A question type the bootstrap seeded with revenue-specific wording: keep the type, make it domain-neutral.
+UPDATE {{fw}}.CONCEPTS SET NAME = 'Action / recommendation',
+       DESCRIPTION = 'Asks the agent to recommend an action or decision, not just report a number.', UPDATED_AT = CURRENT_TIMESTAMP()
+WHERE CONCEPT_ID = 'type.action' AND NAME = 'Action / HR';
+
+-- Add the two persona steps to an existing loop order (after resolve/assets and after link_runs), once.
+UPDATE {{fw}}.SETTINGS SET VALUE = (
+    SELECT ARRAY_AGG(s) WITHIN GROUP (ORDER BY i) FROM (
+        SELECT f.VALUE::STRING AS s, f.INDEX * 10 AS i FROM TABLE(FLATTEN(INPUT => (SELECT VALUE FROM {{fw}}.SETTINGS WHERE AGENT_ID = '*' AND KEY = 'loop_steps'))) f
+        UNION ALL SELECT 'personas', COALESCE((SELECT MAX(f.INDEX) FROM TABLE(FLATTEN(INPUT => (SELECT VALUE FROM {{fw}}.SETTINGS WHERE AGENT_ID = '*' AND KEY = 'loop_steps'))) f
+                                               WHERE f.VALUE::STRING IN ('resolve', 'assets')), 0) * 10 + 5
+        UNION ALL SELECT 'tag_questions', COALESCE((SELECT MAX(f.INDEX) FROM TABLE(FLATTEN(INPUT => (SELECT VALUE FROM {{fw}}.SETTINGS WHERE AGENT_ID = '*' AND KEY = 'loop_steps'))) f
+                                                    WHERE f.VALUE::STRING = 'link_runs'), 0) * 10 + 5))
+WHERE AGENT_ID = '*' AND KEY = 'loop_steps' AND NOT ARRAY_CONTAINS('personas'::VARIANT, VALUE);

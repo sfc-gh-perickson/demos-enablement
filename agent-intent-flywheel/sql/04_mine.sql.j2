@@ -1,0 +1,483 @@
+-- Concept mining: discovery pool -> agglomerative clusters -> failure lift -> LLM-drafted + LLM-judged proposals
+-- -> {{fw}}.PROPOSED_CONCEPTS -> human approve/reject (re-embeds).
+-- Pool reasons (per intent candidate, intent_type layer excluded):
+--   UNRESOLVED      no concept assigned at all
+--   LOW_CONFIDENCE  best assignment below resolve_min_confidence
+--   LEXICAL_GAP     resolved, but the raw evidence span is far from the concept embedding (new surface form)
+-- Failure lift = failure rate of traces in the cluster / failure rate of all traces of the agent, where a trace "fails"
+-- when it has a low judge band ({{fw}}.SCORES if present, plus built-in eval scores), was rephrased, or got thumbs-down.
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+
+CREATE TABLE IF NOT EXISTS {{fw}}.CANDIDATE_SPAN_EMB (
+    AGENT_ID STRING NOT NULL, SOURCE STRING NOT NULL, SOURCE_ID STRING NOT NULL, CANDIDATE_ID STRING NOT NULL,
+    SPAN_EMB VECTOR(FLOAT, 1024), PRIMARY KEY (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID)
+);
+CREATE TABLE IF NOT EXISTS {{fw}}.DISCOVERY_POOL (
+    AGENT_ID STRING NOT NULL, SOURCE STRING NOT NULL, SOURCE_ID STRING NOT NULL, CANDIDATE_ID STRING NOT NULL,
+    POOL_REASON STRING, NEAREST_CONCEPT STRING, BEST_CONFIDENCE FLOAT, SPAN_TO_CONCEPT_SIM FLOAT,
+    POOLED_AT TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(), PRIMARY KEY (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID)
+);
+CREATE TABLE IF NOT EXISTS {{fw}}.DISCOVERY_CLUSTERS (
+    AGENT_ID STRING NOT NULL, RUN_ID STRING, SOURCE STRING, SOURCE_ID STRING, CANDIDATE_ID STRING NOT NULL, CLUSTER_ID STRING
+);
+
+-- Per-trace failure signals (many-to-many safe: one row per trace).
+CREATE OR REPLACE PROCEDURE {{fw}}.BUILD_TRACE_FAILURES(AGENT_ID STRING)
+RETURNS VARIANT LANGUAGE PYTHON RUNTIME_VERSION = '3.11' PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run' EXECUTE AS CALLER
+AS
+$$
+import json
+def run(session, AGENT_ID):
+    session.sql("USE DATABASE {{db}}").collect()
+    low = session.sql("SELECT VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID=? AND KEY='low_band_threshold'", params=[AGENT_ID]).collect()
+    low = float(json.loads(low[0]["VALUE"])) if low else 0.5
+    cols = {r["COLUMN_NAME"] for r in session.sql(
+        "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='{{fw}}' AND TABLE_NAME='SCORES'").collect()}
+    rid = next((c for c in ("REQUEST_ID", "TRACE_ID", "SOURCE_ID") if c in cols), None)
+    judge = (f"UNION ALL SELECT {rid}::STRING, SCORE::FLOAT FROM {{fw}}.SCORES WHERE AGENT_ID = ?"
+             if rid and "SCORE" in cols and "AGENT_ID" in cols else "")
+    # one table shared by every agent: replace only this agent's rows (a CREATE OR REPLACE would wipe the others)
+    session.sql("""CREATE TABLE IF NOT EXISTS {{fw}}.TRACE_FAILURES (AGENT_ID STRING, REQUEST_ID STRING, SOURCE STRING,
+        LOW_BAND BOOLEAN, REPHRASED BOOLEAN, THUMBS_DOWN BOOLEAN, MIN_SCORE FLOAT, JUDGE_SCORES_AVAILABLE BOOLEAN)""").collect()
+    session.sql("BEGIN").collect()
+    session.sql("DELETE FROM {{fw}}.TRACE_FAILURES WHERE AGENT_ID = ?", params=[AGENT_ID]).collect()
+    session.sql(f"""INSERT INTO {{fw}}.TRACE_FAILURES
+        WITH sc AS (SELECT REQUEST_ID, SCORE::FLOAT SCORE FROM {{fw}}.V_EVAL_SCORES WHERE AGENT_ID = ?
+                    AND METRIC_NAME IN ('answer_correctness', 'logical_consistency') {judge})
+        SELECT t.AGENT_ID, t.REQUEST_ID, t.SOURCE,
+               COALESCE(MIN(sc.SCORE) <= {float(low)}, FALSE) AS LOW_BAND,
+               EXISTS (SELECT 1 FROM {{fw}}.V_REPHRASES r WHERE r.AGENT_ID = t.AGENT_ID AND r.REQUEST_ID = t.REQUEST_ID) AS REPHRASED,
+               EXISTS (SELECT 1 FROM {{fw}}.V_FEEDBACK f WHERE f.AGENT_ID = t.AGENT_ID AND f.REQUEST_ID = t.REQUEST_ID AND NOT f.POSITIVE) AS THUMBS_DOWN,
+               MIN(sc.SCORE) AS MIN_SCORE, {('TRUE' if judge else 'FALSE')} AS JUDGE_SCORES_AVAILABLE
+        FROM {{fw}}.V_TRACES t LEFT JOIN sc ON sc.REQUEST_ID = t.REQUEST_ID
+        WHERE t.AGENT_ID = ? GROUP BY 1, 2, 3""", params=[AGENT_ID] + ([AGENT_ID] if judge else []) + [AGENT_ID]).collect()
+    session.sql("COMMIT").collect()
+    r = session.sql("SELECT COUNT(*) N, COUNT_IF(LOW_BAND OR REPHRASED OR THUMBS_DOWN) F FROM {{fw}}.TRACE_FAILURES WHERE AGENT_ID = ?",
+                    params=[AGENT_ID]).collect()[0]
+    return {"traces": r["N"], "failing": r["F"], "judge_scores_used": bool(judge)}
+$$;
+
+CREATE OR REPLACE PROCEDURE {{fw}}.BUILD_DISCOVERY_POOL(AGENT_ID STRING)
+RETURNS VARIANT LANGUAGE PYTHON RUNTIME_VERSION = '3.11' PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run' EXECUTE AS CALLER
+AS
+$$
+import json, re
+def run(session, AGENT_ID):
+    session.sql("USE DATABASE {{db}}").collect()
+    st = {r["KEY"]: json.loads(r["VALUE"]) for r in session.sql(
+        "SELECT KEY, VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ?", params=[AGENT_ID]).collect()}
+    emb_model = st.get("embed_model", "snowflake-arctic-embed-l-v2.0")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", emb_model):
+        raise ValueError("bad embed model")
+    minc = float(st.get("resolve_min_confidence", 0.55))
+    # average-linkage clustering is quadratic in the pool, so keep the strongest signals: unresolved first, then low
+    # confidence, then the widest lexical gaps (an agent with long technical questions can put ~10k spans here)
+    cap = int(st.get("discovery_pool_max", 2000))
+    session.sql(f"""INSERT INTO {{fw}}.CANDIDATE_SPAN_EMB (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID, SPAN_EMB)
+        SELECT c.AGENT_ID, c.SOURCE, c.SOURCE_ID, c.CANDIDATE_ID, AI_EMBED('{emb_model}', c.EVIDENCE_SPAN)::VECTOR(FLOAT,1024)
+        FROM {{fw}}.INTENT_CANDIDATES c
+        WHERE c.AGENT_ID = ? AND c.EVIDENCE_SPAN IS NOT NULL AND NOT EXISTS (SELECT 1 FROM {{fw}}.CANDIDATE_SPAN_EMB s
+              WHERE s.AGENT_ID = c.AGENT_ID AND s.SOURCE = c.SOURCE AND s.SOURCE_ID = c.SOURCE_ID AND s.CANDIDATE_ID = c.CANDIDATE_ID)
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY c.SOURCE, c.SOURCE_ID, c.CANDIDATE_ID ORDER BY c.EVIDENCE_SPAN) = 1""",
+        params=[AGENT_ID]).collect()
+    session.sql("DELETE FROM {{fw}}.DISCOVERY_POOL WHERE AGENT_ID = ?", params=[AGENT_ID]).collect()
+    session.sql(f"""INSERT INTO {{fw}}.DISCOVERY_POOL (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID, POOL_REASON, NEAREST_CONCEPT,
+                        BEST_CONFIDENCE, SPAN_TO_CONCEPT_SIM)
+        WITH best AS (
+          SELECT AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID, CONCEPT_ID, CONFIDENCE FROM {{fw}}.CONCEPT_MAP WHERE AGENT_ID = ?
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID
+                                     ORDER BY IFF(LAYER = 'intent_type', 1, 0), CONFIDENCE DESC) = 1),
+        nearest AS (
+          SELECT AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID, CONCEPT_ID FROM {{fw}}.CANDIDATE_RETRIEVAL
+          WHERE AGENT_ID = ? AND LAYER <> 'intent_type'
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID ORDER BY SIM DESC) = 1),
+        x AS (
+          SELECT c.AGENT_ID, c.SOURCE, c.SOURCE_ID, c.CANDIDATE_ID, b.CONFIDENCE,
+                 COALESCE(b.CONCEPT_ID, n.CONCEPT_ID) AS NEAREST,
+                 VECTOR_COSINE_SIMILARITY(s.SPAN_EMB, e.EMB) AS SPAN_SIM, b.CONCEPT_ID AS RESOLVED
+          FROM {{fw}}.INTENT_CANDIDATES c
+          LEFT JOIN best b USING (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID)
+          LEFT JOIN nearest n USING (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID)
+          LEFT JOIN {{fw}}.CANDIDATE_SPAN_EMB s USING (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID)
+          LEFT JOIN {{fw}}.CONCEPT_EMB e ON e.AGENT_ID = c.AGENT_ID AND e.CONCEPT_ID = b.CONCEPT_ID
+          WHERE c.AGENT_ID = ? AND COALESCE(c.LAYER_HINT, 'business') <> 'intent_type'
+            AND ARRAY_SIZE(SPLIT(TRIM(c.EVIDENCE_SPAN), ' ')) >= 2
+          -- one row per candidate: {{fw}}.INTENT_CANDIDATES and CANDIDATE_SPAN_EMB can hold repeats of a key
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY c.SOURCE, c.SOURCE_ID, c.CANDIDATE_ID ORDER BY SPAN_SIM NULLS LAST) = 1)
+        SELECT AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID,
+               CASE WHEN RESOLVED IS NULL THEN 'UNRESOLVED' WHEN CONFIDENCE < {minc} THEN 'LOW_CONFIDENCE' ELSE 'LEXICAL_GAP' END,
+               NEAREST, CONFIDENCE, SPAN_SIM
+        FROM x WHERE RESOLVED IS NULL OR CONFIDENCE < {minc} OR SPAN_SIM < 0.30
+        QUALIFY ROW_NUMBER() OVER (ORDER BY IFF(RESOLVED IS NULL, 0, IFF(CONFIDENCE < {minc}, 1, 2)), SPAN_SIM NULLS FIRST,
+                                            CONFIDENCE NULLS FIRST, SOURCE_ID, CANDIDATE_ID) <= {cap}""",
+        params=[AGENT_ID, AGENT_ID, AGENT_ID]).collect()
+    rows = session.sql("SELECT POOL_REASON, COUNT(*) N FROM {{fw}}.DISCOVERY_POOL WHERE AGENT_ID = ? GROUP BY 1",
+                       params=[AGENT_ID]).collect()
+    return {r["POOL_REASON"]: r["N"] for r in rows}
+$$;
+
+-- Agglomerative clustering on 0.6 * meaning (intent embedding) + 0.4 * surface form (span embedding).
+CREATE OR REPLACE PROCEDURE {{fw}}.CLUSTER_DISCOVERY_POOL(AGENT_ID STRING)
+RETURNS VARIANT LANGUAGE PYTHON RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python', 'scikit-learn', 'numpy', 'pandas')
+HANDLER = 'run' EXECUTE AS CALLER
+AS
+$$
+import json, uuid
+import numpy as np
+import pandas as pd
+from sklearn.cluster import AgglomerativeClustering
+
+def run(session, AGENT_ID):
+    session.sql("USE DATABASE {{db}}").collect()
+    st = {r["KEY"]: json.loads(r["VALUE"]) for r in session.sql(
+        "SELECT KEY, VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ?", params=[AGENT_ID]).collect()}
+    sim_cut = float(st.get("cluster_threshold", 0.78))
+    w = float(st.get("cluster_meaning_weight", 0.6))
+    rows = session.sql("""SELECT p.SOURCE, p.SOURCE_ID, p.CANDIDATE_ID, c.EMB::ARRAY AS EMB, s.SPAN_EMB::ARRAY AS SPAN_EMB
+        FROM {{fw}}.DISCOVERY_POOL p
+        JOIN {{fw}}.INTENT_CANDIDATES c USING (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID)
+        JOIN {{fw}}.CANDIDATE_SPAN_EMB s USING (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID)
+        WHERE p.AGENT_ID = ?
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY p.SOURCE, p.SOURCE_ID, p.CANDIDATE_ID ORDER BY p.SOURCE) = 1""", params=[AGENT_ID]).collect()
+    session.sql("DELETE FROM {{fw}}.DISCOVERY_CLUSTERS WHERE AGENT_ID = ?", params=[AGENT_ID]).collect()
+    if len(rows) < 2:
+        return {"pool": len(rows), "clusters": 0}
+    def mat(col):
+        m = np.array([np.array(json.loads(r[col]) if isinstance(r[col], str) else r[col], dtype=float) for r in rows])
+        return m / np.linalg.norm(m, axis=1, keepdims=True)
+    X = w * mat("EMB") + (1 - w) * mat("SPAN_EMB")
+    X = X / np.linalg.norm(X, axis=1, keepdims=True)
+    labels = AgglomerativeClustering(n_clusters=None, metric="cosine", linkage="average",
+                                     distance_threshold=1 - sim_cut).fit_predict(X)
+    run_id = str(uuid.uuid4())[:8]
+    df = pd.DataFrame({"AGENT_ID": AGENT_ID, "RUN_ID": run_id,
+                       "SOURCE": [r["SOURCE"] for r in rows], "SOURCE_ID": [r["SOURCE_ID"] for r in rows],
+                       "CANDIDATE_ID": [r["CANDIDATE_ID"] for r in rows],
+                       "CLUSTER_ID": [f"{run_id}-{int(l):03d}" for l in labels]})
+    session.write_pandas(df, "DISCOVERY_CLUSTERS", schema="{{fw}}", database="{{db}}", auto_create_table=False, overwrite=False)
+    return {"pool": len(rows), "clusters": int(len(set(labels))), "run_id": run_id}
+$$;
+
+-- Cluster summary + failure lift + LLM draft + LLM judge -> PROPOSED_CONCEPTS (replaces open 'proposed' rows).
+CREATE OR REPLACE PROCEDURE {{fw}}.PROPOSE_CONCEPTS(AGENT_ID STRING)
+RETURNS VARIANT LANGUAGE PYTHON RUNTIME_VERSION = '3.11' PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run' EXECUTE AS CALLER
+AS
+$$
+import json, re
+
+DRAFT_SCHEMA = {"type": "object", "properties": {
+    "name": {"type": "string"}, "description": {"type": "string"},
+    "about_business_thing": {"type": "boolean"},
+    "synonyms": {"type": "array", "items": {"type": "string"}},
+    "is_modeled": {"type": "boolean"},
+    "parent_concept_id": {"type": "string"},
+    "relationship": {"type": "string", "enum": ["PARENT_OF", "CONFUSABLE_WITH", "RELATED", "NONE"]}},
+    "required": ["name", "description", "about_business_thing", "synonyms", "is_modeled", "parent_concept_id", "relationship"]}
+JUDGE_SCHEMA = {"type": "object", "properties": {"score": {"type": "number"}, "coherence": {"type": "number"},
+    "distinctness": {"type": "number"}, "usefulness": {"type": "number"},
+    "verdict": {"type": "string", "enum": ["new_concept", "synonym_of_existing", "noise"]}, "rationale": {"type": "string"}},
+    "required": ["score", "coherence", "distinctness", "usefulness", "verdict", "rationale"]}
+
+def run(session, AGENT_ID):
+    session.sql("USE DATABASE {{db}}").collect()
+    st = {r["KEY"]: json.loads(r["VALUE"]) for r in session.sql(
+        "SELECT KEY, VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ?", params=[AGENT_ID]).collect()}
+    model = st.get("draft_model", "claude-sonnet-4-6")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", model):
+        raise ValueError("bad model")
+    min_size = int(st.get("min_cluster_size", 3))
+    params = json.dumps({"max_tokens": 2000, "temperature": 0.2})
+    session.call("{{fw}}.BUILD_TRACE_FAILURES", AGENT_ID)
+
+    session.sql(f"""CREATE OR REPLACE TEMPORARY TABLE {{fw}}._CLUSTER_SUMMARY AS
+        WITH m AS (
+          SELECT d.CLUSTER_ID, d.SOURCE, d.SOURCE_ID, c.INTENT_TEXT, c.EVIDENCE_SPAN, p.POOL_REASON, p.NEAREST_CONCEPT
+          FROM {{fw}}.DISCOVERY_CLUSTERS d
+          JOIN {{fw}}.INTENT_CANDIDATES c USING (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID)
+          JOIN {{fw}}.DISCOVERY_POOL p USING (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID)
+          WHERE d.AGENT_ID = ?),
+        traces AS (SELECT DISTINCT CLUSTER_ID, SOURCE_ID AS REQUEST_ID FROM m WHERE SOURCE = 'TRACE'),
+        base AS (SELECT COUNT(*) N, AVG(IFF(LOW_BAND OR REPHRASED OR THUMBS_DOWN, 1, 0)) FAIL,
+                        AVG(IFF(LOW_BAND, 1, 0)) LOW, AVG(IFF(REPHRASED, 1, 0)) REPH, AVG(IFF(THUMBS_DOWN, 1, 0)) TD
+                 FROM {{fw}}.TRACE_FAILURES WHERE AGENT_ID = ?),
+        lift AS (
+          SELECT t.CLUSTER_ID, COUNT(*) N_TRACES,
+                 AVG(IFF(f.LOW_BAND OR f.REPHRASED OR f.THUMBS_DOWN, 1, 0)) FAIL,
+                 AVG(IFF(f.LOW_BAND, 1, 0)) LOW, AVG(IFF(f.REPHRASED, 1, 0)) REPH, AVG(IFF(f.THUMBS_DOWN, 1, 0)) TD
+          FROM traces t JOIN {{fw}}.TRACE_FAILURES f ON f.AGENT_ID = ? AND f.REQUEST_ID = t.REQUEST_ID
+          GROUP BY 1)
+        SELECT m.CLUSTER_ID, COUNT(*) AS MEMBER_COUNT,
+               ARRAY_SLICE(ARRAY_UNIQUE_AGG(m.EVIDENCE_SPAN), 0, 10) AS SPANS,
+               ARRAY_SLICE(ARRAY_UNIQUE_AGG(m.INTENT_TEXT), 0, 10) AS INTENTS,
+               ARRAY_SLICE(ARRAY_UNIQUE_AGG(IFF(m.SOURCE = 'TRACE', m.SOURCE_ID, NULL)), 0, 10) AS EXAMPLE_TRACES,
+               MODE(m.NEAREST_CONCEPT) AS NEAREST_CONCEPT,
+               ANY_VALUE(l.N_TRACES) AS N_TRACES,
+               DIV0NULL(ANY_VALUE(l.FAIL), ANY_VALUE(b.FAIL)) AS FAILURE_LIFT,
+               OBJECT_CONSTRUCT('n_traces', ANY_VALUE(l.N_TRACES), 'baseline_traces', ANY_VALUE(b.N),
+                   'fail_rate', ANY_VALUE(l.FAIL), 'fail_rate_baseline', ANY_VALUE(b.FAIL),
+                   'low_band_rate', ANY_VALUE(l.LOW), 'low_band_baseline', ANY_VALUE(b.LOW),
+                   'rephrase_rate', ANY_VALUE(l.REPH), 'rephrase_baseline', ANY_VALUE(b.REPH),
+                   'thumbs_down_rate', ANY_VALUE(l.TD), 'thumbs_down_baseline', ANY_VALUE(b.TD)) AS LIFT_DETAIL
+        FROM m LEFT JOIN lift l USING (CLUSTER_ID) CROSS JOIN base b
+        GROUP BY 1 HAVING COUNT(DISTINCT m.SOURCE_ID) >= {min_size}""", params=[AGENT_ID, AGENT_ID, AGENT_ID]).collect()
+
+    session.sql("""CREATE OR REPLACE TEMPORARY TABLE {{fw}}._CLUSTER_REASONS AS
+        SELECT CLUSTER_ID, OBJECT_AGG(POOL_REASON, N::VARIANT) AS POOL_REASONS FROM (
+          SELECT d.CLUSTER_ID, p.POOL_REASON, COUNT(*) N FROM {{fw}}.DISCOVERY_CLUSTERS d
+          JOIN {{fw}}.DISCOVERY_POOL p USING (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID)
+          WHERE d.AGENT_ID = ? GROUP BY 1, 2) GROUP BY 1""", params=[AGENT_ID]).collect()
+
+    n = session.sql("SELECT COUNT(*) N FROM {{fw}}._CLUSTER_SUMMARY").collect()[0]["N"]
+    session.sql("DELETE FROM {{fw}}.PROPOSED_CONCEPTS WHERE AGENT_ID = ? AND STATUS IN ('proposed', 'folded')", params=[AGENT_ID]).collect()
+    if n == 0:
+        return {"clusters_with_support": 0, "proposed": 0}
+
+    catalog = session.sql("""SELECT LISTAGG(CONCEPT_ID || ' (' || NAME || ')', '; ') WITHIN GROUP (ORDER BY CONCEPT_ID) C
+        FROM {{fw}}.CONCEPTS WHERE AGENT_ID = ? AND LAYER = 'business' AND STATUS NOT IN ('retired', 'rejected')""", params=[AGENT_ID]).collect()[0]["C"]
+    # business concepts only: name the thing users ask about, never what the agent should do about it
+    draft_prompt = ("You are the ontologist for an analytics agent's BUSINESS ontology. The user-request spans below did not "
+        "resolve cleanly to existing concepts. Propose ONE business concept they share: a metric, entity, attribute, "
+        "classification, time grain or business definition (e.g. 'Customer Status History', 'Bookings Variance', "
+        "'Fiscal Quarter'). Name the business thing, NOT the agent behaviour: never 'Clarification', 'Resolution', "
+        "'Lookup', 'Unavailable', 'Limitation', 'Disambiguation', 'Refusal' or 'Exposure' in the name. Give a concise name "
+        "(2-5 words), a one-sentence business definition an annotator could apply, synonyms seen in the spans, is_modeled "
+        "(false if the agent appears to have no governed data for it), about_business_thing (false if the spans are only "
+        "about agent behaviour such as clarifying, refusing, formatting or exposing SQL, with no business subject), and the "
+        "closest existing business concept id from the catalog (or NONE) with the relationship: PARENT_OF if the catalog "
+        "concept is broader, CONFUSABLE_WITH if users mix them up, RELATED otherwise.\nCatalog: " + (catalog or "")[:5000])
+    judge_prompt = ("Act as a skeptical ontology reviewer (LLM-as-judge). Score this proposed concept 0-1 on coherence of "
+        "the spans with the definition, distinctness from the nearest existing concept, and usefulness for monitoring and "
+        "improving the agent (high failure lift raises usefulness). verdict: new_concept | synonym_of_existing | noise. "
+        "score = overall.")
+    fmt_d = json.dumps({"type": "json", "schema": DRAFT_SCHEMA})
+    fmt_j = json.dumps({"type": "json", "schema": JUDGE_SCHEMA})
+    session.sql(f"""INSERT INTO {{fw}}.PROPOSED_CONCEPTS (AGENT_ID, PROPOSAL_ID, CLUSTER_ID, LAYER, NAME, DESCRIPTION,
+                        SYNONYMS, EXAMPLE_TRACES, MEMBER_COUNT, POOL_REASONS, FAILURE_LIFT, LIFT_DETAIL, JUDGE_VERDICT)
+        WITH d AS (
+          SELECT s.*, r.POOL_REASONS, TRY_PARSE_JSON(AI_COMPLETE('{model}', ? || '\\nNearest existing concept: '
+                   || COALESCE(s.NEAREST_CONCEPT, 'none') || '\\nSpans: ' || ARRAY_TO_STRING(s.SPANS, ' | ')
+                   || '\\nNormalized intents: ' || ARRAY_TO_STRING(s.INTENTS, ' | '), PARSE_JSON(?), PARSE_JSON(?))::STRING) AS DRAFT
+          FROM {{fw}}._CLUSTER_SUMMARY s LEFT JOIN {{fw}}._CLUSTER_REASONS r USING (CLUSTER_ID)),
+        j AS (
+          SELECT d.*, TRY_PARSE_JSON(AI_COMPLETE('{model}', ? || '\\nProposal: ' || d.DRAFT::STRING
+                   || '\\nSpans: ' || ARRAY_TO_STRING(d.SPANS, ' | ') || '\\nFailure lift vs baseline: '
+                   || COALESCE(ROUND(d.FAILURE_LIFT, 2)::STRING, 'n/a') || ' detail ' || d.LIFT_DETAIL::STRING,
+                   PARSE_JSON(?), PARSE_JSON(?))::STRING) AS JUDGE
+          FROM d)
+        SELECT ?, 'PROP-' || CLUSTER_ID, CLUSTER_ID, 'business', DRAFT:name::STRING, DRAFT:description::STRING,
+               DRAFT:synonyms::ARRAY, EXAMPLE_TRACES, MEMBER_COUNT, POOL_REASONS, FAILURE_LIFT,
+               OBJECT_INSERT(OBJECT_INSERT(OBJECT_INSERT(LIFT_DETAIL, 'nearest_concept', NEAREST_CONCEPT),
+                   'parent_concept_id', NULLIF(UPPER(DRAFT:parent_concept_id::STRING), 'NONE')::VARIANT),
+                   'draft', DRAFT),
+               JUDGE
+        FROM j WHERE DRAFT:name IS NOT NULL AND COALESCE(DRAFT:about_business_thing::BOOLEAN, TRUE)""",
+        params=[draft_prompt, params, fmt_d, judge_prompt, params, fmt_j, AGENT_ID]).collect()
+    folded = fold_duplicates(session, AGENT_ID, st)
+    # the reviewer's 'noise' verdict is final: drop those drafts instead of queueing them for review
+    session.sql("""DELETE FROM {{fw}}.PROPOSED_CONCEPTS
+                   WHERE AGENT_ID = ? AND STATUS = 'proposed' AND JUDGE_VERDICT:verdict::STRING = 'noise'""", params=[AGENT_ID]).collect()
+    r = session.sql("""SELECT COUNT(*) N, COUNT_IF(JUDGE_VERDICT:verdict::STRING = 'new_concept') NEW
+                       FROM {{fw}}.PROPOSED_CONCEPTS WHERE AGENT_ID = ? AND STATUS = 'proposed'""", params=[AGENT_ID]).collect()[0]
+    return {"clusters_with_support": n, "proposed": r["N"], "judged_new_concept": r["NEW"], "folded_duplicates": folded}
+
+
+def fold_duplicates(session, AGENT_ID, st):
+    """Neighbouring clusters often get drafted into the same concept ("Relative Date Resolution" x3). Fold each
+    proposal whose name + definition embeds within proposal_dedupe_sim of a stronger one into it: the keeper takes
+    the union of synonyms and example traces and the summed member count; the others are marked 'folded'."""
+    emb = st.get("embed_model", "snowflake-arctic-embed-l-v2.0")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", emb):
+        raise ValueError("bad embed model")
+    sim = float(st.get("proposal_dedupe_sim", 0.82))
+    pairs = session.sql(f"""WITH e AS (
+          SELECT PROPOSAL_ID, LOWER(TRIM(NAME)) NM, LAYER, COALESCE(JUDGE_VERDICT:score::FLOAT, 0) SCORE, MEMBER_COUNT,
+                 AI_EMBED('{emb}', NAME || ': ' || COALESCE(DESCRIPTION, ''))::VECTOR(FLOAT, 1024) V
+          FROM {{fw}}.PROPOSED_CONCEPTS WHERE AGENT_ID = ? AND STATUS = 'proposed')
+        SELECT a.PROPOSAL_ID A, b.PROPOSAL_ID B, IFF(a.NM = b.NM, 1, VECTOR_COSINE_SIMILARITY(a.V, b.V)) S,
+               a.SCORE SA, a.MEMBER_COUNT MA, b.SCORE SB, b.MEMBER_COUNT MB
+        FROM e a JOIN e b ON a.PROPOSAL_ID < b.PROPOSAL_ID
+        WHERE a.NM = b.NM OR VECTOR_COSINE_SIMILARITY(a.V, b.V) >= ? ORDER BY S DESC""", params=[AGENT_ID, sim]).collect()
+    keeper = {}
+    def root(x):
+        while keeper.get(x, x) != x:
+            x = keeper[x]
+        return x
+    rank = {}
+    for r in pairs:
+        rank[r["A"]] = (r["SA"], r["MA"]); rank[r["B"]] = (r["SB"], r["MB"])
+    for r in pairs:
+        a, b = root(r["A"]), root(r["B"])
+        if a != b:
+            win, lose = (a, b) if rank[a] >= rank[b] else (b, a)
+            keeper[lose] = win
+    groups = {}
+    for x in keeper:
+        groups.setdefault(root(x), []).append(x)
+    for win, losers in groups.items():
+        session.sql("""UPDATE {{fw}}.PROPOSED_CONCEPTS t SET
+              SYNONYMS = ARRAY_DISTINCT(ARRAY_CAT(COALESCE(t.SYNONYMS, []), s.SYN)),
+              EXAMPLE_TRACES = ARRAY_SLICE(ARRAY_DISTINCT(ARRAY_CAT(COALESCE(t.EXAMPLE_TRACES, []), s.EX)), 0, 20),
+              MEMBER_COUNT = t.MEMBER_COUNT + s.N,
+              LIFT_DETAIL = OBJECT_INSERT(t.LIFT_DETAIL, 'folded', PARSE_JSON(?), TRUE)
+            FROM (SELECT ARRAY_UNION_AGG(COALESCE(SYNONYMS, [])) SYN, ARRAY_UNION_AGG(COALESCE(EXAMPLE_TRACES, [])) EX, SUM(MEMBER_COUNT) N
+                  FROM {{fw}}.PROPOSED_CONCEPTS WHERE AGENT_ID = ? AND ARRAY_CONTAINS(PROPOSAL_ID::VARIANT, PARSE_JSON(?))) s
+            WHERE t.AGENT_ID = ? AND t.PROPOSAL_ID = ?""",
+            params=[json.dumps(losers), AGENT_ID, json.dumps(losers), AGENT_ID, win]).collect()
+        session.sql("""UPDATE {{fw}}.PROPOSED_CONCEPTS SET STATUS = 'folded',
+                       LIFT_DETAIL = OBJECT_INSERT(LIFT_DETAIL, 'folded_into', ?::VARIANT, TRUE)
+                       WHERE AGENT_ID = ? AND ARRAY_CONTAINS(PROPOSAL_ID::VARIANT, PARSE_JSON(?))""",
+                    params=[win, AGENT_ID, json.dumps(losers)]).collect()
+    # a proposal that restates a concept already in the ontology is not new: park it against that concept
+    known = session.sql(f"""UPDATE {{fw}}.PROPOSED_CONCEPTS t SET STATUS = 'folded',
+          LIFT_DETAIL = OBJECT_INSERT(t.LIFT_DETAIL, 'folded_into', m.CONCEPT_ID::VARIANT, TRUE)
+        FROM (SELECT p.PROPOSAL_ID, c.CONCEPT_ID FROM {{fw}}.PROPOSED_CONCEPTS p
+              JOIN {{fw}}.CONCEPTS c ON c.AGENT_ID = p.AGENT_ID AND c.LAYER = 'business' AND c.STATUS NOT IN ('retired', 'rejected')
+              JOIN {{fw}}.CONCEPT_EMB e ON e.AGENT_ID = c.AGENT_ID AND e.CONCEPT_ID = c.CONCEPT_ID
+              WHERE p.AGENT_ID = ? AND p.STATUS = 'proposed'
+                AND (LOWER(TRIM(p.NAME)) = LOWER(TRIM(c.NAME)) OR VECTOR_COSINE_SIMILARITY(e.EMB,
+                     AI_EMBED('{emb}', p.NAME || ': ' || COALESCE(p.DESCRIPTION, ''))::VECTOR(FLOAT, 1024)) >= ?)
+              QUALIFY ROW_NUMBER() OVER (PARTITION BY p.PROPOSAL_ID ORDER BY IFF(LOWER(TRIM(p.NAME)) = LOWER(TRIM(c.NAME)), 0, 1)) = 1) m
+        WHERE t.AGENT_ID = ? AND t.PROPOSAL_ID = m.PROPOSAL_ID""", params=[AGENT_ID, sim + 0.04, AGENT_ID]).collect()
+    return len(keeper) + (known[0][0] if known else 0)
+$$;
+
+-- One-shot mining run: pool -> cluster -> propose.
+CREATE OR REPLACE PROCEDURE {{fw}}.MINE_CONCEPTS(AGENT_ID STRING)
+RETURNS VARIANT LANGUAGE PYTHON RUNTIME_VERSION = '3.11' PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run' EXECUTE AS CALLER
+AS
+$$
+import json
+def run(session, AGENT_ID):
+    session.sql("USE DATABASE {{db}}").collect()
+    out = {}
+    for p in ("BUILD_DISCOVERY_POOL", "CLUSTER_DISCOVERY_POOL", "PROPOSE_CONCEPTS"):
+        v = session.call(f"{{fw}}.{p}", AGENT_ID)
+        out[p.lower()] = json.loads(v) if isinstance(v, str) else v
+    session.sql("""MERGE INTO {{fw}}.WATERMARKS t USING (SELECT ? AGENT_ID, 'MINE' STEP) s
+        ON t.AGENT_ID = s.AGENT_ID AND t.STEP = s.STEP
+        WHEN MATCHED THEN UPDATE SET LAST_RUN = CURRENT_TIMESTAMP(), LAST_TS = CURRENT_TIMESTAMP()
+        WHEN NOT MATCHED THEN INSERT (AGENT_ID, STEP, LAST_TS) VALUES (s.AGENT_ID, s.STEP, CURRENT_TIMESTAMP())""",
+        params=[AGENT_ID]).collect()
+    return out
+$$;
+
+-- Review a proposal. DECISION: approve | reject | merge (MERGE_INTO = existing concept id; spans become synonyms).
+-- approve -> {{fw}}.CONCEPTS (ORIGIN MINED, confirmed) + link to parent + CONCEPT_EMB re-embed.
+-- REGISTER_BO / BO_DOMAIN are ignored (Business Ontology publishing was removed); kept so existing callers still match.
+CREATE OR REPLACE PROCEDURE {{fw}}.REVIEW_PROPOSAL(AGENT_ID STRING, PROPOSAL_ID STRING, DECISION STRING,
+    EDITED_NAME STRING DEFAULT NULL, EDITED_DESCRIPTION STRING DEFAULT NULL, MERGE_INTO STRING DEFAULT NULL,
+    COMMENT STRING DEFAULT NULL, REGISTER_BO BOOLEAN DEFAULT FALSE, BO_DOMAIN STRING DEFAULT NULL)
+RETURNS VARIANT LANGUAGE PYTHON RUNTIME_VERSION = '3.11' PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run' EXECUTE AS CALLER
+AS
+$$
+import json, re
+
+def slug(s):
+    return re.sub(r"[^a-z0-9]+", "_", (s or "").lower()).strip("_")[:50]
+
+def run(session, AGENT_ID, PROPOSAL_ID, DECISION, EDITED_NAME, EDITED_DESCRIPTION, MERGE_INTO, COMMENT, REGISTER_BO, BO_DOMAIN):
+    session.sql("USE DATABASE {{db}}").collect()
+    d = (DECISION or "").lower()
+    if d not in ("approve", "reject", "merge"):
+        raise ValueError("DECISION must be approve | reject | merge")
+    rows = session.sql("SELECT * FROM {{fw}}.PROPOSED_CONCEPTS WHERE AGENT_ID = ? AND PROPOSAL_ID = ?",
+                       params=[AGENT_ID, PROPOSAL_ID]).collect()
+    if not rows:
+        raise ValueError(f"no proposal {PROPOSAL_ID}")
+    p = rows[0].as_dict()
+    lift = json.loads(p["LIFT_DETAIL"] or "{}")
+    out = {"proposal_id": PROPOSAL_ID, "decision": d}
+    emb_model = json.loads(session.sql("SELECT VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID=? AND KEY='embed_model'",
+                                       params=[AGENT_ID]).collect()[0]["VALUE"])
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", emb_model):
+        raise ValueError("bad embed model")
+
+    def reembed(cid):
+        session.sql(f"""MERGE INTO {{fw}}.CONCEPT_EMB t USING (
+              SELECT AGENT_ID, CONCEPT_ID, LAYER, NAME || ': ' || COALESCE(DESCRIPTION, '') ||
+                     COALESCE(' Synonyms: ' || ARRAY_TO_STRING(SYNONYMS, ', '), '') AS TXT
+              FROM {{fw}}.CONCEPTS WHERE AGENT_ID = ? AND CONCEPT_ID = ?) s
+            ON t.AGENT_ID = s.AGENT_ID AND t.CONCEPT_ID = s.CONCEPT_ID
+            WHEN MATCHED THEN UPDATE SET EMB_TEXT = s.TXT, LAYER = s.LAYER, EMB = AI_EMBED('{emb_model}', s.TXT)::VECTOR(FLOAT,1024),
+                 EMBEDDED_AT = CURRENT_TIMESTAMP()
+            WHEN NOT MATCHED THEN INSERT (AGENT_ID, CONCEPT_ID, LAYER, EMB_TEXT, EMB)
+                 VALUES (s.AGENT_ID, s.CONCEPT_ID, s.LAYER, s.TXT, AI_EMBED('{emb_model}', s.TXT)::VECTOR(FLOAT,1024))""",
+            params=[AGENT_ID, cid]).collect()
+
+    if d == "approve":
+        layer = "business"   # mined concepts are business terms; behaviours are curated by hand
+        name = EDITED_NAME or p["NAME"]
+        desc = EDITED_DESCRIPTION or p["DESCRIPTION"]
+        cid = ("biz." if layer == "business" else "cap.") + slug(name)
+        draft = lift.get("draft") or {}
+        # MERGE ... INSERT only takes VALUES, so update-then-insert (the old INSERT ... SELECT form never compiled)
+        session.sql("""UPDATE {{fw}}.CONCEPTS SET NAME = ?, DESCRIPTION = ?, STATUS = 'confirmed', UPDATED_AT = CURRENT_TIMESTAMP()
+                       WHERE AGENT_ID = ? AND CONCEPT_ID = ?""", params=[name, desc, AGENT_ID, cid]).collect()
+        session.sql("""INSERT INTO {{fw}}.CONCEPTS (AGENT_ID, CONCEPT_ID, LAYER, NAME, DESCRIPTION, SYNONYMS, EXAMPLES, IS_MODELED, STATUS, ORIGIN)
+            SELECT ?, ?, ?, ?, ?, PARSE_JSON(?), PARSE_JSON(?), ?, 'confirmed', 'MINED'
+            WHERE NOT EXISTS (SELECT 1 FROM {{fw}}.CONCEPTS WHERE AGENT_ID = ? AND CONCEPT_ID = ?)""",
+            params=[AGENT_ID, cid, layer, name, desc, json.dumps(json.loads(p["SYNONYMS"] or "[]")),
+                    json.dumps(json.loads(p["EXAMPLE_TRACES"] or "[]")[:5]), bool(draft.get("is_modeled", True)), AGENT_ID, cid]).collect()
+        parent = (lift.get("parent_concept_id") or "").lower()
+        rel = draft.get("relationship")
+        hit = session.sql("SELECT CONCEPT_ID FROM {{fw}}.CONCEPTS WHERE AGENT_ID = ? AND LOWER(CONCEPT_ID) = ? AND LAYER = 'business'",
+                          params=[AGENT_ID, parent]).collect() if parent else []
+        parent = hit[0]["CONCEPT_ID"] if hit else ""
+        rel = rel if rel in ("PARENT_OF", "CONFUSABLE_WITH", "RELATED") else "RELATED"
+        if parent and parent != cid:
+            src, dst = (parent, cid) if rel == "PARENT_OF" else (cid, parent)
+            session.sql("""MERGE INTO {{fw}}.CONCEPT_LINKS t USING (SELECT ? A, ? S, ? D, ? R) s
+                ON t.AGENT_ID = s.A AND t.SRC_CONCEPT = s.S AND t.DST_CONCEPT = s.D AND t.REL = s.R
+                WHEN NOT MATCHED THEN INSERT (AGENT_ID, SRC_CONCEPT, DST_CONCEPT, REL, NOTE) VALUES (s.A, s.S, s.D, s.R, 'mined')""",
+                params=[AGENT_ID, src, dst, rel]).collect()
+        reembed(cid)
+        if not parent:   # no usable parent from the draft: relate it to the closest business concept so it is never orphaned
+            near = session.sql("""SELECT o.CONCEPT_ID FROM {{fw}}.CONCEPT_EMB n
+                JOIN {{fw}}.CONCEPT_EMB o ON o.AGENT_ID = n.AGENT_ID AND o.CONCEPT_ID <> n.CONCEPT_ID
+                JOIN {{fw}}.CONCEPTS c ON c.AGENT_ID = o.AGENT_ID AND c.CONCEPT_ID = o.CONCEPT_ID
+                     AND c.LAYER = 'business' AND c.STATUS NOT IN ('retired', 'rejected', 'proposed')
+                WHERE n.AGENT_ID = ? AND n.CONCEPT_ID = ?
+                ORDER BY VECTOR_COSINE_SIMILARITY(n.EMB, o.EMB) DESC LIMIT 1""", params=[AGENT_ID, cid]).collect()
+            if near:
+                parent = near[0]["CONCEPT_ID"]
+                session.sql("""MERGE INTO {{fw}}.CONCEPT_LINKS t USING (SELECT ? A, ? S, ? D, 'RELATED' R) s
+                    ON t.AGENT_ID = s.A AND t.SRC_CONCEPT = s.S AND t.DST_CONCEPT = s.D AND t.REL = s.R
+                    WHEN NOT MATCHED THEN INSERT (AGENT_ID, SRC_CONCEPT, DST_CONCEPT, REL, NOTE) VALUES (s.A, s.S, s.D, s.R, 'mined: nearest')""",
+                    params=[AGENT_ID, cid, parent]).collect()
+        out["concept_id"] = cid
+        out["linked_to"] = parent or None
+    elif d == "merge":
+        if not MERGE_INTO:
+            raise ValueError("MERGE_INTO required")
+        session.sql("""UPDATE {{fw}}.CONCEPTS SET SYNONYMS = ARRAY_DISTINCT(ARRAY_CAT(COALESCE(SYNONYMS, []), PARSE_JSON(?))),
+                       UPDATED_AT = CURRENT_TIMESTAMP() WHERE AGENT_ID = ? AND CONCEPT_ID = ?""",
+            params=[json.dumps(json.loads(p["SYNONYMS"] or "[]")), AGENT_ID, MERGE_INTO]).collect()
+        reembed(MERGE_INTO)
+        out["concept_id"] = MERGE_INTO
+
+    status = {"approve": "approved", "reject": "rejected", "merge": "merged"}[d]
+    session.sql("UPDATE {{fw}}.PROPOSED_CONCEPTS SET STATUS = ? WHERE AGENT_ID = ? AND PROPOSAL_ID = ?",
+                params=[status, AGENT_ID, PROPOSAL_ID]).collect()
+    session.sql("""INSERT INTO {{fw}}.REVIEWS (AGENT_ID, OBJECT_TYPE, OBJECT_ID, DECISION, COMMENT, PAYLOAD)
+                   SELECT ?, 'PROPOSED_CONCEPT', ?, ?, ?, PARSE_JSON(?)""",
+                params=[AGENT_ID, PROPOSAL_ID, status, COMMENT, json.dumps(out, default=str)]).collect()
+    return out
+$$;
+
+-- Review-queue view for the app.
+CREATE OR REPLACE VIEW {{fw}}.V_PROPOSAL_QUEUE AS
+SELECT p.AGENT_ID, p.PROPOSAL_ID, p.CLUSTER_ID, p.LAYER, p.NAME, p.DESCRIPTION, p.SYNONYMS, p.EXAMPLE_TRACES,
+       p.MEMBER_COUNT, p.POOL_REASONS, p.FAILURE_LIFT, p.LIFT_DETAIL:nearest_concept::STRING AS NEAREST_CONCEPT,
+       p.LIFT_DETAIL:parent_concept_id::STRING AS PARENT_CONCEPT_ID, p.LIFT_DETAIL,
+       p.JUDGE_VERDICT:score::FLOAT AS JUDGE_SCORE, p.JUDGE_VERDICT:verdict::STRING AS JUDGE_VERDICT,
+       p.JUDGE_VERDICT:rationale::STRING AS JUDGE_RATIONALE,
+       (p.FAILURE_LIFT >= s.VALUE::FLOAT) AS HIGH_LIFT, p.STATUS, p.CREATED_AT
+FROM {{fw}}.PROPOSED_CONCEPTS p
+JOIN {{fw}}.V_SETTINGS s ON s.AGENT_ID = p.AGENT_ID AND s.KEY = 'failure_lift_threshold';

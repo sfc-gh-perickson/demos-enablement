@@ -1,0 +1,114 @@
+-- 11 Loop orchestration for DERIVED steps only: resolve -> judge -> mine -> escalate (+ run linking, facts, cost).
+-- Simulation is not here (it is the app's button). {{fw}}.RUN_LOOP is what the app's POST /api/loop and
+-- scripts/run_loop.py call; the task DAG runs the same procs and is created SUSPENDED.
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+
+MERGE INTO {{fw}}.SETTINGS t USING (
+    SELECT KEY, PARSE_JSON(VALUE_JSON) AS VALUE, NOTE FROM VALUES
+      ('loop_resolve_max', '200', 'Sources resolved per loop run'),
+      ('loop_judge_max', '100', 'Traces scored per judge per loop run'),
+      ('loop_steps', '["resolve","assets","personas","judge","mine","link_runs","tag_questions","escalate","facts","experiment_compute"]', 'Default RUN_LOOP steps')
+    AS v(KEY, VALUE_JSON, NOTE)
+) s ON t.AGENT_ID = '*' AND t.KEY = s.KEY
+WHEN NOT MATCHED THEN INSERT (AGENT_ID, KEY, VALUE, NOTE) VALUES ('*', s.KEY, s.VALUE, s.NOTE);
+
+-- publishing to Business Ontology was removed: drop the step from saved step lists (default and per agent)
+UPDATE {{fw}}.SETTINGS SET VALUE = PARSE_JSON(REPLACE(VALUE::STRING, '"publish_bo",', ''))
+WHERE KEY = 'loop_steps' AND CONTAINS(VALUE::STRING, '"publish_bo",');
+
+-- Runs the derived steps in order for one agent; each step logs a {{fw}}.LOOP_RUNS row; a failing step is recorded and
+-- the loop continues (later steps tolerate partial input). STEPS = NULL -> settings loop_steps.
+CREATE OR REPLACE PROCEDURE {{fw}}.RUN_LOOP(AGENT_ID STRING, STEPS ARRAY DEFAULT NULL)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json, time, uuid
+
+def setting(session, a, k, d=None):
+    r = session.sql("SELECT VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ? AND KEY = ?", params=[a, k]).collect()
+    v = json.loads(r[0][0]) if r and r[0][0] is not None else None
+    return d if v is None else v
+
+def run(session, agent_id, steps):
+    session.sql("USE DATABASE {{db}}").collect()
+    plan = {
+        "resolve":            ("{{fw}}.RESOLVE_INTENTS", lambda: [agent_id, int(setting(session, agent_id, "loop_resolve_max", 200)), False]),
+        "assets":             ("{{fw}}.EXTRACT_ASSETS", lambda: [agent_id]),
+        "personas":           ("{{fw}}.ATTRIBUTE_PERSONAS", lambda: [agent_id, int(setting(session, agent_id, "loop_persona_max", 300))]),
+        "tag_questions":      ("{{fw}}.TAG_QUESTIONS", lambda: [agent_id, False]),
+        "judge":              ("{{fw}}.SCORE_TRACES", lambda: [agent_id, int(setting(session, agent_id, "loop_judge_max", 100)), None, None]),
+        "mine":               ("{{fw}}.MINE_CONCEPTS", lambda: [agent_id]),
+        "link_runs":          ("{{fw}}.LINK_RUNS", lambda: [agent_id]),
+        "escalate":           ("{{fw}}.PROPOSE", lambda: [agent_id, None]),
+        "facts":              ("{{fw}}.REFRESH", lambda: [agent_id]),
+        "experiment_compute": ("{{fw}}.COMPUTE", lambda: [agent_id]),
+        "suggest":            ("{{fw}}.SUGGEST_QUESTIONS", lambda: [agent_id, None, None, None]),
+    }
+    wanted = list(steps) if steps else setting(session, agent_id, "loop_steps", list(plan))
+    batch = str(uuid.uuid4())
+    out = []
+    for name in wanted:
+        if name not in plan:
+            out.append({"step": name, "error": "unknown step"})
+            continue
+        proc, args = plan[name]
+        lid = str(uuid.uuid4())
+        session.sql("INSERT INTO {{fw}}.LOOP_RUNS (LOOP_ID, AGENT_ID, STEP, STATUS, DETAIL) SELECT ?, ?, ?, 'RUNNING', PARSE_JSON(?)",
+                    params=[lid, agent_id, name, json.dumps({"batch": batch, "proc": proc})]).collect()
+        t = time.time()
+        try:
+            res = session.call(proc, *args())
+            res = json.loads(res) if isinstance(res, str) and res[:1] in "{[" else res
+            status, detail = "OK", {"batch": batch, "proc": proc, "result": res}
+        except Exception as e:
+            status, detail = "FAILED", {"batch": batch, "proc": proc, "error": str(e)[:1500]}
+        detail["sec"] = round(time.time() - t, 1)
+        session.sql("UPDATE {{fw}}.LOOP_RUNS SET STATUS = ?, FINISHED_AT = CURRENT_TIMESTAMP(), DETAIL = PARSE_JSON(?) WHERE LOOP_ID = ?",
+                    params=[status, json.dumps(detail, default=str), lid]).collect()
+        out.append({"step": name, "status": status, "sec": detail["sec"],
+                    **({"error": detail["error"][:300]} if status == "FAILED" else {})})
+    return {"batch": batch, "agent_id": agent_id, "steps": out}
+$$;
+
+-- Task DAG per agent (suspended by default; scripts/run_loop.py --task executes it once on demand). Created by
+-- {{fw}}.CREATE_LOOP_TASK so onboarding can add one for any agent, not just the deploy-time agent.
+-- Children are resumed (enabled within the graph) but the ROOT stays suspended: nothing runs on schedule until a human
+-- resumes it. EXECUTE TASK on the root still runs the whole graph once.
+CREATE OR REPLACE PROCEDURE {{fw}}.CREATE_LOOP_TASK(AGENT_ID STRING, WAREHOUSE STRING DEFAULT '{{wh}}')
+RETURNS VARIANT LANGUAGE PYTHON RUNTIME_VERSION = '3.11' PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run' EXECUTE AS CALLER
+AS
+$$
+import re
+
+def run(session, agent_id, warehouse):
+    session.sql("USE DATABASE {{db}}").collect()
+    if not re.match(r"^[A-Z0-9_$]+\.[A-Z0-9_$]+\.[A-Z0-9_$]+$", agent_id or "") or not re.match(r"^[A-Z0-9_$]+$", (warehouse or "").upper()):
+        return {"ok": False, "error": "agent must be DATABASE.SCHEMA.AGENT_NAME and warehouse a plain name"}
+    name = agent_id.split(".")[-1]
+    other = session.sql("SELECT AGENT_ID FROM {{fw}}.AGENTS WHERE AGENT_NAME = ? AND AGENT_ID <> ?", params=[name, agent_id]).collect()
+    t = f"{{fw}}.{name}" if not other else "{{fw}}." + re.sub(r"[^A-Z0-9_]", "_", agent_id.replace(".", "_"))
+    wh = warehouse.upper()
+    steps = [("ROOT", None, ["resolve"]), ("JUDGE", "ROOT", ["judge"]), ("MINE", "JUDGE", ["mine"]),
+             ("ESCALATE", "MINE", ["link_runs", "escalate", "facts", "experiment_compute"])]
+    for k, after, st in steps:
+        arr = "[" + ", ".join(f"'{x}'" for x in st) + "]"
+        head = (f"CREATE OR REPLACE TASK {t}_LOOP_{k} WAREHOUSE = {wh}\n"
+                + ("  SCHEDULE = 'USING CRON 0 */6 * * * UTC'\n  SUSPEND_TASK_AFTER_NUM_FAILURES = 3\n"
+                   f"  COMMENT = 'Flywheel derived-step DAG for {agent_id} (resolve -> judge -> mine -> escalate -> facts)'\n"
+                   if not after else "")
+                + "  USER_TASK_TIMEOUT_MS = 3600000\n" + (f"  AFTER {t}_LOOP_{after}\n" if after else ""))
+        session.sql(head + f"AS CALL {{fw}}.RUN_LOOP('{agent_id}', {arr})").collect()
+    for k in ("ESCALATE", "MINE", "JUDGE"):
+        session.sql(f"ALTER TASK {t}_LOOP_{k} RESUME").collect()
+    return {"ok": True, "root": f"{t}_LOOP_ROOT", "state": "root suspended; EXECUTE TASK runs the graph once"}
+$$;
+{% if agent_id %}
+CALL {{fw}}.CREATE_LOOP_TASK('{{agent_id}}');
+{% endif %}

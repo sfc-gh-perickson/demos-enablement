@@ -1,0 +1,637 @@
+-- 07b Versioned eval datasets.
+-- {{fw}}.QUESTIONS is the pool; {{fw}}.DATASET_VERSIONS / DATASET_ROWS are immutable cumulative snapshots. Each published
+-- version gets a view {{fw}}.DS_<slug>_V<n> and is registered with SYSTEM$CREATE_EVALUATION_DATASET as
+-- {{fw}}.EVDS_<slug>_V<n> (mapping: query_text -> INPUT_QUERY, expected_tools -> GROUND_TRUTH).
+-- Ground truth is literal: {{fw}}.DRAFT_ROW pins relative dates to an as-of date, writes semantic-view SQL, EXECUTES it,
+-- and states the resulting values; ground_truth_invocations lists the tools the prod version should call.
+-- v1 = read-only copy of the agent's existing eval table (if any) + generated questions.
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+
+MERGE INTO {{fw}}.SETTINGS t USING (
+    SELECT AGENT_ID, KEY, PARSE_JSON(VALUE_JSON) AS VALUE, NOTE FROM VALUES
+      ('*', 'eval_asof_date', 'null', 'As-of date for pinning relative dates in eval rows (null = today)'),
+      ('*', 'seed_eval_table', 'null', 'Existing eval table (INPUT_QUERY, GROUND_TRUTH) copied read-only into EVAL v1'),
+      ('*', 'n_generated_questions', '8', 'Generated questions added to EVAL v1'),
+      ('*', 'draft_sql_row_limit', '50', 'Max result rows kept as literal ground-truth evidence')
+{%- if agent_id %},
+      -- convention: an agent DB with an EVALS.EVAL_SET table (context-eval-demo layout); ignored if absent
+      ('{{agent_id}}', 'seed_eval_table', '"{{agent_db}}.EVALS.EVAL_SET"', 'Seed table for this agent')
+{%- endif %}
+    AS v(AGENT_ID, KEY, VALUE_JSON, NOTE)
+) s ON t.AGENT_ID = s.AGENT_ID AND t.KEY = s.KEY
+WHEN NOT MATCHED THEN INSERT (AGENT_ID, KEY, VALUE, NOTE) VALUES (s.AGENT_ID, s.KEY, s.VALUE, s.NOTE);
+
+CREATE TABLE IF NOT EXISTS {{fw}}.QUESTIONS (
+    AGENT_ID      STRING NOT NULL,
+    QUESTION_ID   STRING NOT NULL,
+    QUESTION_TEXT STRING NOT NULL,
+    GROUND_TRUTH  VARIANT,                -- {"ground_truth_output": ..., "ground_truth_invocations": [...]}
+    ORIGIN        STRING,                 -- SEED | GENERATED | ESCALATED
+    SOURCE_REF    VARIANT,                -- seed row / generation prompt / escalation id + request id
+    CONCEPT_HINTS ARRAY,                  -- concepts the question targets (resolver maps EVAL_ROW sources authoritatively)
+    QUESTION_TYPE STRING,
+    ASOF_DATE     DATE,
+    EVIDENCE      VARIANT,                -- executed SQL + result rows behind the literal ground truth
+    STATUS        STRING DEFAULT 'active', -- active | drafted | retired
+    CREATED_AT    TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, QUESTION_ID)
+);
+
+CREATE TABLE IF NOT EXISTS {{fw}}.DATASET_VERSIONS (
+    AGENT_ID        STRING NOT NULL,
+    DATASET_VERSION NUMBER NOT NULL,
+    VIEW_NAME       STRING,
+    DATASET_NAME    STRING,               -- registered Snowflake evaluation dataset
+    N_ROWS          NUMBER,
+    N_ADDED         NUMBER,
+    PARENT_VERSION  NUMBER,
+    NOTE            STRING,
+    REGISTER_RESULT STRING,
+    CREATED_BY      STRING DEFAULT CURRENT_USER(),
+    CREATED_AT      TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, DATASET_VERSION)
+);
+
+-- ROW_ID = '<agent-slug>:<question_id>' is stable across versions (RESOLVE source 'EVAL_ROW' uses it).
+CREATE TABLE IF NOT EXISTS {{fw}}.DATASET_ROWS (
+    AGENT_ID        STRING NOT NULL,
+    DATASET_VERSION NUMBER NOT NULL,
+    ROW_ID          STRING NOT NULL,
+    QUESTION_ID     STRING NOT NULL,
+    INPUT_QUERY     STRING NOT NULL,
+    GROUND_TRUTH    VARIANT,
+    PRIMARY KEY (AGENT_ID, DATASET_VERSION, ROW_ID)
+);
+
+CREATE TABLE IF NOT EXISTS {{fw}}.RUNS (
+    AGENT_ID        STRING NOT NULL,
+    RUN_NAME        STRING NOT NULL,
+    DATASET_VERSION NUMBER,               -- NULL for runs discovered in OBS that predate the flywheel
+    ALIAS           STRING,
+    VERSION_NAME    STRING,
+    VARIANT_ID      STRING,               -- {{fw}}.VARIANTS when the run was an experiment
+    STARTED_AT      TIMESTAMP_LTZ,
+    STATUS          STRING,
+    CONFIG          VARIANT,
+    ORIGIN          STRING DEFAULT 'FLYWHEEL', -- FLYWHEEL | DISCOVERED
+    PRIMARY KEY (AGENT_ID, RUN_NAME)
+);
+
+-- Run record -> dataset row (ids only; scores stay in {{fw}}.V_EVAL_SCORES / {{fw}}.SCORES).
+-- COVERED: questions of DATASET_VERSION this run answered (a run counts as a run of the eval set only when complete)
+ALTER TABLE {{fw}}.RUNS ADD COLUMN IF NOT EXISTS COVERED NUMBER;
+
+CREATE TABLE IF NOT EXISTS {{fw}}.CONCEPT_MAP_SUPERSEDED (
+    AGENT_ID STRING, SOURCE STRING, SOURCE_ID STRING, CANDIDATE_ID STRING, CONCEPT_ID STRING, LAYER STRING, ROLE STRING,
+    EVIDENCE_SPAN STRING, CONFIDENCE FLOAT, METHOD STRING, RESOLVED_AT TIMESTAMP_LTZ, SUPERSEDED_AT TIMESTAMP_LTZ
+);
+
+CREATE TABLE IF NOT EXISTS {{fw}}.RUN_RESULTS (
+    AGENT_ID   STRING NOT NULL,
+    RUN_NAME   STRING NOT NULL,
+    REQUEST_ID STRING NOT NULL,
+    ROW_ID     STRING,
+    QUESTION_ID STRING,
+    LINKED_AT  TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, RUN_NAME, REQUEST_ID)
+);
+
+-- Built-in (Tier A) eval scores per run record: derived values copied from {{fw}}.V_EVAL_SCORES by {{fw}}.LINK_RUNS so
+-- Dynamic Tables (which cannot read AI_OBSERVABILITY_EVENTS as owner) can aggregate them.
+CREATE TABLE IF NOT EXISTS {{fw}}.RUN_SCORES (
+    AGENT_ID   STRING NOT NULL,
+    RUN_NAME   STRING NOT NULL,
+    REQUEST_ID STRING NOT NULL,
+    METRIC     STRING NOT NULL,
+    SCORE      FLOAT,
+    PRIMARY KEY (AGENT_ID, RUN_NAME, REQUEST_ID, METRIC)
+);
+
+CREATE OR REPLACE VIEW {{fw}}.V_LATEST_VERSION AS
+SELECT * FROM {{fw}}.DATASET_VERSIONS
+QUALIFY ROW_NUMBER() OVER (PARTITION BY AGENT_ID ORDER BY DATASET_VERSION DESC) = 1;
+
+CREATE OR REPLACE VIEW {{fw}}.V_LATEST_ROWS AS
+SELECT r.* FROM {{fw}}.DATASET_ROWS r
+JOIN {{fw}}.V_LATEST_VERSION v ON v.AGENT_ID = r.AGENT_ID AND v.DATASET_VERSION = r.DATASET_VERSION;
+
+------------------------------------------------------------------------------------------------ literal ground truth
+-- Drafts one eval row for QUESTION. TRACE_CONTEXT (optional) = what the agent did on a real trace, so the drafter can
+-- see the failure. Returns {ok, question, asof_date, sql, rows, ground_truth: {...}, error}.
+CREATE OR REPLACE PROCEDURE {{fw}}.DRAFT_ROW(AGENT_ID STRING, QUESTION STRING, TRACE_CONTEXT STRING DEFAULT NULL)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import datetime, json, re
+
+DRAFT_SCHEMA = {"type": "object", "properties": {
+    "question": {"type": "string"},
+    "sql": {"type": "string"},
+    "expected_tools": {"type": "array", "items": {"type": "string"}},
+    "answerable": {"type": "boolean"},
+    "decline_reason": {"type": "string"}},
+    "required": ["question", "sql", "expected_tools", "answerable"]}
+GT_SCHEMA = {"type": "object", "properties": {"ground_truth_output": {"type": "string"}},
+             "required": ["ground_truth_output"]}
+
+def setting(session, agent_id, key, default=None):
+    r = session.sql("SELECT VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ? AND KEY = ?", params=[agent_id, key]).collect()
+    v = json.loads(r[0][0]) if r and r[0][0] is not None else None
+    return default if v is None else v
+
+def complete(session, model, prompt, schema):
+    fmt = json.dumps({"type": "json", "schema": schema})
+    r = session.sql("SELECT AI_COMPLETE(model => ?, prompt => ?, response_format => PARSE_JSON(?))::STRING",
+                    params=[model, prompt, fmt]).collect()
+    return json.loads(r[0][0])
+
+def run(session, agent_id, question, trace_context):
+    session.sql("USE DATABASE {{db}}").collect()
+    model = setting(session, agent_id, "draft_model", "claude-sonnet-4-6")
+    prod_alias = setting(session, agent_id, "prod_alias")
+    asof = setting(session, agent_id, "eval_asof_date") or datetime.date.today().isoformat()
+    limit = int(setting(session, agent_id, "draft_sql_row_limit", 50))
+    ctx = session.sql("""SELECT c.* FROM {{fw}}.V_VERSION_CONTEXT c WHERE c.AGENT_ID = ?
+                         ORDER BY IFF(c.ALIAS = ?, 0, 1), c.VERSION_NAME DESC LIMIT 1""",
+                      params=[agent_id, prod_alias]).collect()
+    if not ctx:
+        return {"ok": False, "error": "no agent version context (run bootstrap)"}
+    c = ctx[0]
+    tools = [r[0] for r in session.sql("SELECT TOOL_NAME FROM {{fw}}.TOOLS WHERE AGENT_ID = ? AND VERSION_NAME = ?",
+                                       params=[agent_id, c["VERSION_NAME"]]).collect()]
+    prompt = f"""You write one evaluation row for a data agent. Today / as-of date: {asof}.
+1. Rewrite the user question so every relative date ("last month", "this quarter", "YTD") becomes explicit absolute dates
+   relative to {asof}. Keep the user's wording otherwise.
+2. Write ONE Snowflake SELECT that returns the governed answer, preferably against the semantic view:
+   SELECT * FROM SEMANTIC_VIEW(<sv_fqn> METRICS <table>.<metric> DIMENSIONS <table>.<dim> WHERE <table>.<dim> ... )
+   Follow the business rules exactly. Only SELECT/WITH. The SELECT must return the final answer values themselves
+   (COUNT / SUM / aggregates, or a short top-N list), never raw rows the reader would have to count.
+3. If the question is out of scope, asks for something the data does not model, or the instructions say to decline,
+   set answerable=false, give decline_reason, and sql = ''.
+4. expected_tools: the tool names (from the list) the agent should call, in order, following the agent instructions.
+   When answerable, it MUST include the data tool that runs the query (e.g. a cortex_analyst_text_to_sql tool), plus any
+   lookup tools the instructions require first. [] if it should decline without tools.
+
+Agent instructions:
+{c['INSTRUCTIONS']}
+
+Tools: {c['TOOLS_BLOCK']}
+
+Semantic model:
+{c['SV_OUTLINE']}
+
+Business rules:
+{c['RULES_BLOCK']}
+
+Out of scope:
+{c['OOS_BLOCK']}
+
+Unmodeled intents:
+{c['MISSING_BLOCK']}
+
+What the agent did on the production trace (may be wrong):
+{trace_context or '(none)'}
+
+User question: {question}"""
+    d = complete(session, model, prompt, DRAFT_SCHEMA)
+    rows, err, truncated, sql = [], None, False, (d.get("sql") or "").strip().rstrip(";")
+    if d.get("answerable") and sql:
+        for attempt in range(2):
+            if not re.match(r"(?is)^\s*(select|with)\b", sql) or re.search(r"(?is)\b(insert|update|delete|merge|drop|create|alter|grant|call)\b", sql):
+                err = "draft SQL is not a read-only SELECT"
+                break
+            try:
+                res = session.sql(f"SELECT * FROM ({sql}) LIMIT {limit + 1}").collect()
+                truncated = len(res) > limit
+                res = res[:limit]
+                rows = [{k: (str(v) if v is not None else None) for k, v in r.as_dict().items()} for r in res]
+                err = None
+                break
+            except Exception as e:
+                err = str(e)[:800]
+                if attempt == 0:
+                    fix = complete(session, model, prompt + f"\n\nYour previous SQL failed:\n{sql}\nError: {err}\nReturn a corrected row.",
+                                   DRAFT_SCHEMA)
+                    sql = (fix.get("sql") or "").strip().rstrip(";")
+                    d.update({k: fix[k] for k in ("question", "expected_tools", "answerable") if k in fix})
+        if err:
+            return {"ok": False, "question": d.get("question"), "sql": sql, "error": err, "asof_date": asof}
+    gt_prompt = f"""Write the ground_truth_output for an agent evaluation row, in the style:
+"<the literal answer with exact numbers>. A value within +/-1% of <number> is correct. <what a wrong answer would look like>."
+Use ONLY the result rows below for numbers. State the governed definition used. If the question should be declined,
+describe the correct decline behavior and that inventing numbers is incorrect.
+Business rules:
+{c['RULES_BLOCK']}
+Question: {d.get('question') or question}
+Answerable: {d.get('answerable')} {d.get('decline_reason') or ''}
+SQL: {sql}
+Result rows ({len(rows)}{', TRUNCATED: more rows exist; never derive a count or total from the number of rows shown' if truncated else ''}):
+{json.dumps(rows)[:6000]}"""
+    gt = complete(session, model, gt_prompt, GT_SCHEMA)
+    inv = [{"tool_name": t, "tool_sequence": i + 1} for i, t in enumerate(x for x in (d.get("expected_tools") or []) if x in tools)]
+    return {"ok": True, "question": d.get("question") or question, "asof_date": asof, "sql": sql, "rows": rows[:limit],
+            "answerable": d.get("answerable"), "version_name": c["VERSION_NAME"], "truncated": truncated,
+            "ground_truth": {"ground_truth_output": gt["ground_truth_output"], "ground_truth_invocations": inv}}
+$$;
+
+------------------------------------------------------------------------------------------------ publish
+-- New cumulative version = previous version rows (minus retired questions) + QUESTION_IDS (NULL = every active question
+-- not yet in a version). Creates {{fw}}.DS_<slug>_V<n> and registers the evaluation dataset.
+CREATE OR REPLACE PROCEDURE {{fw}}.PUBLISH_VERSION(AGENT_ID STRING, QUESTION_IDS ARRAY DEFAULT NULL, NOTE STRING DEFAULT NULL,
+                                                REGISTER BOOLEAN DEFAULT TRUE)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json, re
+
+def as_obj(v):
+    return json.loads(v) if isinstance(v, str) else v
+
+def run(session, agent_id, question_ids, note, register):
+    session.sql("USE DATABASE {{db}}").collect()
+    slug = re.sub(r"[^A-Z0-9]+", "_", agent_id.upper()).strip("_")
+    prev = session.sql("SELECT MAX(DATASET_VERSION) FROM {{fw}}.DATASET_VERSIONS WHERE AGENT_ID = ?", params=[agent_id]).collect()[0][0]
+    n = int(prev or 0) + 1
+    # rows left by an earlier failed publish of the same version number
+    session.sql("DELETE FROM {{fw}}.DATASET_ROWS WHERE AGENT_ID = ? AND DATASET_VERSION = ?", params=[agent_id, n]).collect()
+    if question_ids:
+        new_filter = "AND q.QUESTION_ID IN (SELECT VALUE::STRING FROM TABLE(FLATTEN(PARSE_JSON(?))))"
+        new_params = [json.dumps(list(question_ids))]
+    else:
+        new_filter, new_params = "", []
+    session.sql(f"""INSERT INTO {{fw}}.DATASET_ROWS (AGENT_ID, DATASET_VERSION, ROW_ID, QUESTION_ID, INPUT_QUERY, GROUND_TRUTH)
+        SELECT ?, ?, ROW_ID, QUESTION_ID, INPUT_QUERY, GROUND_TRUTH FROM (
+            SELECT r.ROW_ID, r.QUESTION_ID, r.INPUT_QUERY, r.GROUND_TRUTH FROM {{fw}}.DATASET_ROWS r
+            JOIN {{fw}}.QUESTIONS q ON q.AGENT_ID = r.AGENT_ID AND q.QUESTION_ID = r.QUESTION_ID AND q.STATUS <> 'retired'
+            WHERE r.AGENT_ID = ? AND r.DATASET_VERSION = ?
+            UNION
+            SELECT ? || ':' || q.QUESTION_ID, q.QUESTION_ID, q.QUESTION_TEXT, q.GROUND_TRUTH FROM {{fw}}.QUESTIONS q
+            WHERE q.AGENT_ID = ? AND q.STATUS = 'active' AND q.GROUND_TRUTH IS NOT NULL {new_filter}
+              AND NOT EXISTS (SELECT 1 FROM {{fw}}.DATASET_ROWS x WHERE x.AGENT_ID = q.AGENT_ID AND x.QUESTION_ID = q.QUESTION_ID
+                              AND x.DATASET_VERSION = ?))""",
+        params=[agent_id, n, agent_id, prev or 0, slug, agent_id] + new_params + [prev or 0]).collect()
+    counts = session.sql("""SELECT COUNT(*) n, COUNT_IF(QUESTION_ID NOT IN (SELECT QUESTION_ID FROM {{fw}}.DATASET_ROWS
+                              WHERE AGENT_ID = ? AND DATASET_VERSION = ?)) added
+                            FROM {{fw}}.DATASET_ROWS WHERE AGENT_ID = ? AND DATASET_VERSION = ?""",
+                         params=[agent_id, prev or 0, agent_id, n]).collect()[0]
+    if counts[0] == 0:
+        return {"ok": False, "error": "no rows to publish"}
+    if prev and counts[1] == 0 and not question_ids:
+        session.sql("DELETE FROM {{fw}}.DATASET_ROWS WHERE AGENT_ID = ? AND DATASET_VERSION = ?", params=[agent_id, n]).collect()
+        return {"ok": False, "error": f"nothing new since v{prev}"}
+    db = session.get_current_database().strip('"')
+    view = f"{db}.{{fw}}.DS_{slug}_V{n}"
+    aid = agent_id.replace("'", "''")
+    session.sql(f"""CREATE OR REPLACE VIEW {view} COMMENT = 'Eval dataset v{n} for {aid}' AS
+        SELECT ROW_ID, QUESTION_ID, INPUT_QUERY, GROUND_TRUTH FROM {{fw}}.DATASET_ROWS
+        WHERE AGENT_ID = '{aid}' AND DATASET_VERSION = {n}""").collect()
+    session.sql("""INSERT INTO {{fw}}.DATASET_VERSIONS (AGENT_ID, DATASET_VERSION, VIEW_NAME, N_ROWS, N_ADDED, PARENT_VERSION, NOTE)
+                   SELECT ?, ?, ?, ?, ?, NULLIF(?, 0), NULLIF(?, '')""",
+                params=[agent_id, n, view, counts[0], counts[1], int(prev or 0), note or ""]).collect()
+    reg = as_obj(session.call("{{fw}}.REGISTER_VERSION", agent_id, n)) if register else {"register": "skipped"}
+    return {"ok": True, "dataset_version": n, "view": view, "rows": counts[0], "added": counts[1], **reg}
+$$;
+
+-- Registers (or re-registers) a published version as a Snowflake evaluation dataset {{fw}}.EVDS_<slug>_V<n>.
+-- Drops a stale dataset of the same name first (left by an earlier failed attempt); published rows are immutable.
+CREATE OR REPLACE PROCEDURE {{fw}}.REGISTER_VERSION(AGENT_ID STRING, DATASET_VERSION NUMBER)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import re
+
+def run(session, agent_id, version):
+    session.sql("USE DATABASE {{db}}").collect()
+    v = session.sql("SELECT VIEW_NAME FROM {{fw}}.DATASET_VERSIONS WHERE AGENT_ID = ? AND DATASET_VERSION = ?",
+                    params=[agent_id, int(version)]).collect()
+    if not v:
+        return {"register": f"ERROR: no published version {version}"}
+    slug = re.sub(r"[^A-Z0-9]+", "_", agent_id.upper()).strip("_")
+    dsname = f"{{db}}.{{fw}}.EVDS_{slug}_V{int(version)}"
+    try:
+        session.sql(f"DROP DATASET IF EXISTS {dsname}").collect()
+        reg = str(session.sql("CALL SYSTEM$CREATE_EVALUATION_DATASET('Cortex Agent', ?, ?, "
+                              "OBJECT_CONSTRUCT('query_text', 'INPUT_QUERY', 'expected_tools', 'GROUND_TRUTH'))",
+                              params=[v[0][0], dsname]).collect()[0][0])
+        ok = True
+    except Exception as e:
+        reg, ok = "ERROR: " + str(e)[:600], False
+    session.sql("UPDATE {{fw}}.DATASET_VERSIONS SET DATASET_NAME = NULLIF(?, ''), REGISTER_RESULT = ? "
+                "WHERE AGENT_ID = ? AND DATASET_VERSION = ?",
+                params=[dsname if ok else "", reg, agent_id, int(version)]).collect()
+    return {"dataset": dsname if ok else None, "register": reg}
+$$;
+
+------------------------------------------------------------------------------------------------ v1 seed
+-- Idempotent: does nothing if the agent already has a dataset version.
+CREATE OR REPLACE PROCEDURE {{fw}}.SEED_V1(AGENT_ID STRING, N_GENERATED NUMBER DEFAULT NULL)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import hashlib, json
+
+GEN_SCHEMA = {"type": "object", "properties": {"questions": {"type": "array", "items": {"type": "object", "properties": {
+    "question": {"type": "string"}, "persona_id": {"type": "string"}, "concepts": {"type": "array", "items": {"type": "string"}},
+    "question_type": {"type": "string"}}, "required": ["question", "concepts"]}}}, "required": ["questions"]}
+
+def setting(session, agent_id, key, default=None):
+    r = session.sql("SELECT VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ? AND KEY = ?", params=[agent_id, key]).collect()
+    v = json.loads(r[0][0]) if r and r[0][0] is not None else None
+    return default if v is None else v
+
+def as_obj(v):
+    return json.loads(v) if isinstance(v, str) else v
+
+def qid(prefix, text):
+    return prefix + "_" + hashlib.md5(text.strip().lower().encode()).hexdigest()[:10]
+
+def run(session, agent_id, n_generated):
+    session.sql("USE DATABASE {{db}}").collect()
+    if session.sql("SELECT COUNT(*) FROM {{fw}}.DATASET_VERSIONS WHERE AGENT_ID = ?", params=[agent_id]).collect()[0][0]:
+        return {"skipped": "dataset v1 already exists"}
+    out = {"seed": 0, "generated": 0, "generation_failures": []}
+    # ONE base table per agent (eval_set_source); seed_eval_table is the older key. v1 = that table, later versions
+    # only add accepted questions, so every run of a version answers the same question list.
+    seed = setting(session, agent_id, "eval_set_source") or setting(session, agent_id, "seed_eval_table")
+    if isinstance(seed, list):
+        seed = seed[0] if seed else None
+    out["seed_tables"] = []
+    for tbl in ([seed] if seed else []):
+        try:
+            cols = {r["column_name"].upper() for r in session.sql(f"SHOW COLUMNS IN TABLE {tbl}").collect()}
+        except Exception:
+            cols = set()
+        if not {"INPUT_QUERY", "GROUND_TRUTH"} <= cols:
+            out["seed_tables"].append(f"{tbl} not found or lacks INPUT_QUERY/GROUND_TRUTH; skipped")
+            continue
+        idc = "QUESTION_ID" if "QUESTION_ID" in cols else "NULL"
+        typ = "QUESTION_TYPE" if "QUESTION_TYPE" in cols else "CATEGORY" if "CATEGORY" in cols else "NULL"
+        r = session.sql(f"""MERGE INTO {{fw}}.QUESTIONS t USING (
+                SELECT 'seed_' || SUBSTR(MD5(LOWER(TRIM(INPUT_QUERY))), 1, 10) AS QUESTION_ID, INPUT_QUERY,
+                       GROUND_TRUTH, {typ}::STRING AS QTYPE,
+                       OBJECT_CONSTRUCT('table', ?, 'source_question_id', {idc}::STRING) AS REF
+                FROM {tbl} WHERE INPUT_QUERY IS NOT NULL
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY LOWER(TRIM(INPUT_QUERY)) ORDER BY 1) = 1) s
+            ON t.AGENT_ID = ? AND t.QUESTION_ID = s.QUESTION_ID
+            WHEN NOT MATCHED THEN INSERT (AGENT_ID, QUESTION_ID, QUESTION_TEXT, GROUND_TRUTH, ORIGIN, SOURCE_REF, QUESTION_TYPE, STATUS)
+                VALUES (?, s.QUESTION_ID, s.INPUT_QUERY, s.GROUND_TRUTH, 'SEED', s.REF, s.QTYPE, 'active')""",
+            params=[tbl, agent_id, agent_id]).collect()
+        out["seed"] += int(r[0][0])
+        out["seed_tables"].append(f"{tbl}: {int(r[0][0])} new")
+    n = int(n_generated if n_generated is not None else setting(session, agent_id, "n_generated_questions", 8))
+    if n > 0:
+        model = setting(session, agent_id, "draft_model", "claude-sonnet-4-6")
+        personas = session.sql("SELECT LISTAGG(PERSONA_ID || ': ' || NAME || ' - ' || COALESCE(DESCRIPTION, ''), '\n') FROM {{fw}}.PERSONAS "
+                               "WHERE AGENT_ID = ? AND STATUS <> 'rejected'", params=[agent_id]).collect()[0][0]
+        concepts = session.sql("SELECT LISTAGG(CONCEPT_ID || ' (' || LAYER || '): ' || COALESCE(NAME, '') || COALESCE(' - ' || LEFT(DESCRIPTION, 120), ''), '\n') "
+                               "FROM {{fw}}.CONCEPTS WHERE AGENT_ID = ? AND STATUS NOT IN ('retired', 'proposed')", params=[agent_id]).collect()[0][0]
+        existing = session.sql("SELECT LISTAGG(QUESTION_TEXT, '\n') FROM {{fw}}.QUESTIONS WHERE AGENT_ID = ?", params=[agent_id]).collect()[0][0]
+        prompt = f"""Generate {n} realistic, diverse questions business users would ask this data agent. Cover concepts
+NOT already covered by the existing questions, mix intent types (lookup, breakdown, trend, compare, rank, define) and include
+at least one out-of-scope or unmodeled ask. Tag each with the ontology concept ids it targets (any layer, possibly several).
+Personas:
+{personas}
+Ontology concepts:
+{concepts}
+Existing eval questions (do not repeat):
+{existing or '(none)'}"""
+        fmt = json.dumps({"type": "json", "schema": GEN_SCHEMA})
+        gen = json.loads(session.sql("SELECT AI_COMPLETE(model => ?, prompt => ?, response_format => PARSE_JSON(?))::STRING",
+                                     params=[model, prompt, fmt]).collect()[0][0]).get("questions", [])[:n]
+        for g in gen:
+            d = as_obj(session.call("{{fw}}.DRAFT_ROW", agent_id, g["question"], None))
+            if not d.get("ok"):
+                out["generation_failures"].append({"question": g["question"], "error": d.get("error")})
+                continue
+            q = d["question"]
+            session.sql("""MERGE INTO {{fw}}.QUESTIONS t USING (
+                    SELECT ? AS QID, ? AS AID, ? AS QT, PARSE_JSON(?) AS GT, PARSE_JSON(?) AS REF, PARSE_JSON(?) AS HINTS,
+                           NULLIF(?, '') AS QTYPE, ?::DATE AS ASOF, PARSE_JSON(?) AS EVIDENCE) s
+                ON t.AGENT_ID = s.AID AND t.QUESTION_ID = s.QID
+                WHEN NOT MATCHED THEN INSERT (AGENT_ID, QUESTION_ID, QUESTION_TEXT, GROUND_TRUTH, ORIGIN, SOURCE_REF, CONCEPT_HINTS,
+                                              QUESTION_TYPE, ASOF_DATE, EVIDENCE, STATUS)
+                VALUES (s.AID, s.QID, s.QT, s.GT, 'GENERATED', s.REF, s.HINTS, s.QTYPE, s.ASOF, s.EVIDENCE, 'active')""",
+                params=[qid("gen", q), agent_id, q, json.dumps(d["ground_truth"]),
+                        json.dumps({"original_question": g["question"], "persona_id": g.get("persona_id")}),
+                        json.dumps(g.get("concepts") or []), g.get("question_type") or "", d["asof_date"],
+                        json.dumps({"sql": d.get("sql"), "rows": d.get("rows"), "version_name": d.get("version_name")})]).collect()
+            out["generated"] += 1
+    out["publish"] = as_obj(session.call("{{fw}}.PUBLISH_VERSION", agent_id, None, "v1: seed eval table + generated questions", True))
+    return out
+$$;
+
+------------------------------------------------------------------------------------------------ reset
+-- Removes the flywheel-owned eval set of one agent (questions, versions, rows, eval-row concept mappings, run links) so
+-- SEED_V1 can rebuild v1 from eval_set_source. Never touches the source tables, traces or eval scores.
+CREATE OR REPLACE PROCEDURE {{fw}}.RESET_EVAL_SET(AGENT_ID STRING)
+RETURNS VARIANT
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+BEGIN
+    USE DATABASE {{db}};
+    DELETE FROM {{fw}}.CONCEPT_MAP WHERE AGENT_ID = :AGENT_ID AND SOURCE = 'EVAL_ROW';
+    DELETE FROM {{fw}}.CANDIDATE_RETRIEVAL WHERE AGENT_ID = :AGENT_ID AND SOURCE = 'EVAL_ROW';
+    DELETE FROM {{fw}}.INTENT_CANDIDATES WHERE AGENT_ID = :AGENT_ID AND SOURCE = 'EVAL_ROW';
+    DELETE FROM {{fw}}.SUGGESTED_QUESTIONS WHERE AGENT_ID = :AGENT_ID AND STATUS = 'accepted';
+    DELETE FROM {{fw}}.DATASET_ROWS WHERE AGENT_ID = :AGENT_ID;
+    DELETE FROM {{fw}}.DATASET_VERSIONS WHERE AGENT_ID = :AGENT_ID;
+    DELETE FROM {{fw}}.QUESTIONS WHERE AGENT_ID = :AGENT_ID;
+    UPDATE {{fw}}.RUN_RESULTS SET ROW_ID = NULL, QUESTION_ID = NULL WHERE AGENT_ID = :AGENT_ID;
+    UPDATE {{fw}}.RUNS SET DATASET_VERSION = NULL, COVERED = NULL WHERE AGENT_ID = :AGENT_ID AND ORIGIN = 'DISCOVERED';
+    RETURN OBJECT_CONSTRUCT('ok', TRUE);
+END;
+$$;
+
+------------------------------------------------------------------------------------------------ run linking
+-- Registers eval runs seen in OBS (flywheel-started or pre-existing) and links each run record to a dataset row by
+-- question text (eval traces carry the dataset's query_text verbatim). Incremental.
+CREATE OR REPLACE PROCEDURE {{fw}}.LINK_RUNS(AGENT_ID STRING)
+RETURNS VARIANT
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    new_runs NUMBER;
+    linked NUMBER;
+    scores NUMBER;
+    inherited NUMBER;
+BEGIN
+    USE DATABASE {{db}};
+    MERGE INTO {{fw}}.RUNS t USING (
+        SELECT RUN_NAME, MAX(VERSION_NAME) AS VERSION_NAME, MAX(ALIAS) AS ALIAS, MIN(START_TS) AS STARTED_AT
+        FROM {{fw}}.V_TRACES WHERE AGENT_ID = :AGENT_ID AND RUN_NAME IS NOT NULL GROUP BY 1
+    ) s ON t.AGENT_ID = :AGENT_ID AND t.RUN_NAME = s.RUN_NAME
+    WHEN MATCHED AND t.STARTED_AT IS NULL THEN UPDATE SET STARTED_AT = s.STARTED_AT, VERSION_NAME = COALESCE(t.VERSION_NAME, s.VERSION_NAME)
+    WHEN NOT MATCHED THEN INSERT (AGENT_ID, RUN_NAME, ALIAS, VERSION_NAME, STARTED_AT, STATUS, ORIGIN)
+        VALUES (:AGENT_ID, s.RUN_NAME, s.ALIAS, s.VERSION_NAME, s.STARTED_AT, 'OBSERVED', 'DISCOVERED');
+    new_runs := SQLROWCOUNT;
+
+    MERGE INTO {{fw}}.RUN_RESULTS t USING (
+        SELECT tr.RUN_NAME, tr.REQUEST_ID, r.ROW_ID, r.QUESTION_ID
+        FROM {{fw}}.V_TRACES tr
+        JOIN {{fw}}.RUNS ru ON ru.AGENT_ID = tr.AGENT_ID AND ru.RUN_NAME = tr.RUN_NAME
+        LEFT JOIN {{fw}}.DATASET_ROWS r ON r.AGENT_ID = tr.AGENT_ID
+             AND LOWER(TRIM(r.INPUT_QUERY)) = LOWER(TRIM(tr.QUESTION))
+             AND (ru.DATASET_VERSION IS NULL OR r.DATASET_VERSION = ru.DATASET_VERSION)
+        WHERE tr.AGENT_ID = :AGENT_ID AND tr.RUN_NAME IS NOT NULL
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY tr.RUN_NAME, tr.REQUEST_ID ORDER BY r.DATASET_VERSION DESC NULLS LAST) = 1
+    ) s ON t.AGENT_ID = :AGENT_ID AND t.RUN_NAME = s.RUN_NAME AND t.REQUEST_ID = s.REQUEST_ID
+    WHEN MATCHED AND t.ROW_ID IS NULL AND s.ROW_ID IS NOT NULL THEN UPDATE SET ROW_ID = s.ROW_ID, QUESTION_ID = s.QUESTION_ID
+    WHEN NOT MATCHED THEN INSERT (AGENT_ID, RUN_NAME, REQUEST_ID, ROW_ID, QUESTION_ID)
+        VALUES (:AGENT_ID, s.RUN_NAME, s.REQUEST_ID, s.ROW_ID, s.QUESTION_ID);
+    linked := SQLROWCOUNT;
+
+    -- A discovered run is a run of eval set vN when it answered every question of vN (newest such version wins).
+    MERGE INTO {{fw}}.RUNS t USING (
+        SELECT RUN_NAME, MAX_BY(DATASET_VERSION, DATASET_VERSION) AS DATASET_VERSION, MAX_BY(COVERED, DATASET_VERSION) AS COVERED
+        FROM (SELECT rr.RUN_NAME, d.DATASET_VERSION, COUNT(DISTINCT r.QUESTION_ID) AS COVERED, ANY_VALUE(d.N_ROWS) AS N_ROWS
+              FROM {{fw}}.RUN_RESULTS rr
+              JOIN {{fw}}.DATASET_ROWS r ON r.AGENT_ID = rr.AGENT_ID AND r.QUESTION_ID = rr.QUESTION_ID
+              JOIN {{fw}}.DATASET_VERSIONS d ON d.AGENT_ID = r.AGENT_ID AND d.DATASET_VERSION = r.DATASET_VERSION
+              WHERE rr.AGENT_ID = :AGENT_ID GROUP BY 1, 2)
+        WHERE COVERED >= N_ROWS GROUP BY 1
+    ) s ON t.AGENT_ID = :AGENT_ID AND t.RUN_NAME = s.RUN_NAME AND t.ORIGIN = 'DISCOVERED'
+    WHEN MATCHED THEN UPDATE SET DATASET_VERSION = s.DATASET_VERSION, COVERED = s.COVERED;
+    -- checked against an existing eval set and nothing matched: COVERED = 0 (eval_set scope then hides the run);
+    -- partial matches keep their count. With no eval set yet the run stays unchecked (NULL) and visible.
+    UPDATE {{fw}}.RUNS t SET COVERED = COALESCE(s.N, 0) FROM (
+        SELECT ru.RUN_NAME, COUNT(DISTINCT rr.QUESTION_ID) AS N FROM {{fw}}.RUNS ru
+        LEFT JOIN {{fw}}.RUN_RESULTS rr ON rr.AGENT_ID = ru.AGENT_ID AND rr.RUN_NAME = ru.RUN_NAME
+        WHERE ru.AGENT_ID = :AGENT_ID AND ru.ORIGIN = 'DISCOVERED' AND ru.DATASET_VERSION IS NULL GROUP BY 1) s
+    WHERE t.AGENT_ID = :AGENT_ID AND t.RUN_NAME = s.RUN_NAME AND t.ORIGIN = 'DISCOVERED' AND t.DATASET_VERSION IS NULL
+      AND EXISTS (SELECT 1 FROM {{fw}}.DATASET_VERSIONS d WHERE d.AGENT_ID = :AGENT_ID);
+    -- flywheel-started runs know their version; record how many of its questions they answered
+    UPDATE {{fw}}.RUNS t SET COVERED = s.N FROM (
+        SELECT rr.RUN_NAME, COUNT(DISTINCT rr.QUESTION_ID) AS N FROM {{fw}}.RUN_RESULTS rr WHERE rr.AGENT_ID = :AGENT_ID GROUP BY 1) s
+    WHERE t.AGENT_ID = :AGENT_ID AND t.RUN_NAME = s.RUN_NAME AND t.ORIGIN <> 'DISCOVERED';
+
+    MERGE INTO {{fw}}.RUN_SCORES t USING (
+        SELECT RUN_NAME, REQUEST_ID, METRIC_NAME, SCORE FROM {{fw}}.V_EVAL_SCORES
+        WHERE AGENT_ID = :AGENT_ID AND RUN_NAME IS NOT NULL AND REQUEST_ID IS NOT NULL
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY RUN_NAME, REQUEST_ID, METRIC_NAME ORDER BY TS DESC) = 1
+    ) s ON t.AGENT_ID = :AGENT_ID AND t.RUN_NAME = s.RUN_NAME AND t.REQUEST_ID = s.REQUEST_ID AND t.METRIC = s.METRIC_NAME
+    WHEN MATCHED AND NOT EQUAL_NULL(t.SCORE, s.SCORE) THEN UPDATE SET SCORE = s.SCORE
+    WHEN NOT MATCHED THEN INSERT (AGENT_ID, RUN_NAME, REQUEST_ID, METRIC, SCORE)
+        VALUES (:AGENT_ID, s.RUN_NAME, s.REQUEST_ID, s.METRIC_NAME, s.SCORE);
+    scores := SQLROWCOUNT;
+
+    -- Every run of an eval-set question asks the same thing: give each linked run trace the concepts its eval-set row
+    -- resolved to (METHOD = 'EVAL_ROW'), so run traces need no resolve pass of their own and every page sees concepts.
+    INSERT INTO {{fw}}.CONCEPT_MAP (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID, CONCEPT_ID, LAYER, ROLE, EVIDENCE_SPAN, CONFIDENCE, METHOD)
+    SELECT rr.AGENT_ID, 'TRACE', rr.REQUEST_ID, 'row:' || m.CANDIDATE_ID, m.CONCEPT_ID, m.LAYER, m.ROLE, m.EVIDENCE_SPAN, m.CONFIDENCE, 'EVAL_ROW'
+    FROM {{fw}}.RUN_RESULTS rr
+    JOIN {{fw}}.CONCEPT_MAP m ON m.AGENT_ID = rr.AGENT_ID AND m.SOURCE = 'EVAL_ROW' AND m.SOURCE_ID = rr.ROW_ID::STRING
+    WHERE rr.AGENT_ID = :AGENT_ID AND rr.ROW_ID IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM {{fw}}.CONCEPT_MAP x WHERE x.AGENT_ID = rr.AGENT_ID AND x.SOURCE = 'TRACE'
+                      AND x.SOURCE_ID = rr.REQUEST_ID AND x.CANDIDATE_ID = 'row:' || m.CANDIDATE_ID AND x.CONCEPT_ID = m.CONCEPT_ID);
+    inherited := SQLROWCOUNT;
+    -- One classification per eval question: a linked run trace's own resolver matches are set aside (kept in
+    -- {{fw}}.CONCEPT_MAP_SUPERSEDED) once it carries its row's concepts, so every run of a question counts the same way.
+    INSERT INTO {{fw}}.CONCEPT_MAP_SUPERSEDED
+    SELECT m.*, CURRENT_TIMESTAMP() FROM {{fw}}.CONCEPT_MAP m
+    WHERE m.AGENT_ID = :AGENT_ID AND m.SOURCE = 'TRACE' AND COALESCE(m.METHOD, '') <> 'EVAL_ROW'
+      AND EXISTS (SELECT 1 FROM {{fw}}.CONCEPT_MAP i WHERE i.AGENT_ID = m.AGENT_ID AND i.SOURCE = 'TRACE'
+                  AND i.SOURCE_ID = m.SOURCE_ID AND i.METHOD = 'EVAL_ROW');
+    DELETE FROM {{fw}}.CONCEPT_MAP m
+    WHERE m.AGENT_ID = :AGENT_ID AND m.SOURCE = 'TRACE' AND COALESCE(m.METHOD, '') <> 'EVAL_ROW'
+      AND EXISTS (SELECT 1 FROM {{fw}}.CONCEPT_MAP i WHERE i.AGENT_ID = m.AGENT_ID AND i.SOURCE = 'TRACE'
+                  AND i.SOURCE_ID = m.SOURCE_ID AND i.METHOD = 'EVAL_ROW');
+
+    -- Same for personas: a run trace without one takes the persona most runs of the same eval question were given.
+    INSERT INTO {{fw}}.TRACE_PERSONA (AGENT_ID, REQUEST_ID, PERSONA_ID, METHOD, UPDATED_AT)
+    WITH q AS (
+        SELECT rr.QUESTION_ID, p.PERSONA_ID, COUNT(*) AS N FROM {{fw}}.RUN_RESULTS rr
+        JOIN {{fw}}.TRACE_PERSONA p ON p.AGENT_ID = rr.AGENT_ID AND p.REQUEST_ID = rr.REQUEST_ID AND p.PERSONA_ID IS NOT NULL
+        WHERE rr.AGENT_ID = :AGENT_ID AND rr.QUESTION_ID IS NOT NULL GROUP BY 1, 2
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY rr.QUESTION_ID ORDER BY COUNT(*) DESC, p.PERSONA_ID) = 1)
+    SELECT rr.AGENT_ID, rr.REQUEST_ID, q.PERSONA_ID, 'EVAL_QUESTION', CURRENT_TIMESTAMP()
+    FROM {{fw}}.RUN_RESULTS rr JOIN q ON q.QUESTION_ID = rr.QUESTION_ID
+    WHERE rr.AGENT_ID = :AGENT_ID
+      AND NOT EXISTS (SELECT 1 FROM {{fw}}.TRACE_PERSONA x WHERE x.AGENT_ID = rr.AGENT_ID AND x.REQUEST_ID = rr.REQUEST_ID);
+    RETURN OBJECT_CONSTRUCT('runs_merged', :new_runs, 'results_merged', :linked, 'scores_merged', :scores,
+                            'concepts_inherited', :inherited, 'personas_inherited', SQLROWCOUNT);
+END;
+$$;
+
+------------------------------------------------------------------------------------------------ escalation views
+-- Owned by 07_escalate; defined here because they need the EVAL tables above.
+-- Per concept: volume, frozen low-band rate, failure lift vs agent baseline, eval coverage vs prod share.
+CREATE OR REPLACE VIEW {{fw}}.V_CONCEPT_HEALTH AS
+WITH tc AS (                               -- distinct (trace, concept): one trace counts once per concept
+    SELECT DISTINCT m.AGENT_ID, m.SOURCE_ID AS REQUEST_ID, m.CONCEPT_ID, m.LAYER
+    FROM {{fw}}.CONCEPT_MAP m WHERE m.SOURCE = 'TRACE'
+), base AS (
+    SELECT AGENT_ID, COUNT(*) AS N_PROD, AVG(IFF(IS_FAILURE, 1, 0)) AS BASE_FAIL_RATE FROM {{fw}}.V_TRACE_SIGNALS GROUP BY 1
+), ev AS (                                 -- latest dataset rows per concept (resolver map, else question hints)
+    SELECT r.AGENT_ID, c.CONCEPT_ID, COUNT(DISTINCT r.ROW_ID) AS N_EVAL_ROWS
+    FROM {{fw}}.V_LATEST_ROWS r
+    JOIN {{fw}}.QUESTIONS q ON q.AGENT_ID = r.AGENT_ID AND q.QUESTION_ID = r.QUESTION_ID
+    JOIN (SELECT AGENT_ID, SOURCE_ID, CONCEPT_ID FROM {{fw}}.CONCEPT_MAP WHERE SOURCE = 'EVAL_ROW'
+          UNION SELECT q2.AGENT_ID, r2.ROW_ID, h.VALUE::STRING FROM {{fw}}.QUESTIONS q2
+          JOIN {{fw}}.V_LATEST_ROWS r2 ON r2.AGENT_ID = q2.AGENT_ID AND r2.QUESTION_ID = q2.QUESTION_ID,
+          LATERAL FLATTEN(q2.CONCEPT_HINTS) h) c
+      ON c.AGENT_ID = r.AGENT_ID AND c.SOURCE_ID = r.ROW_ID
+    GROUP BY 1, 2
+), ev_total AS (SELECT AGENT_ID, COUNT(*) AS N_ROWS FROM {{fw}}.V_LATEST_ROWS GROUP BY 1),
+agg AS (
+    SELECT tc.AGENT_ID, tc.CONCEPT_ID, ANY_VALUE(tc.LAYER) AS LAYER,
+           COUNT(*) AS N_TRACES,
+           COUNT_IF(sg.N_FROZEN > 0) AS N_FROZEN_SCORED,
+           COUNT_IF(sg.IS_LOW_BAND) AS N_LOW_BAND,
+           COUNT_IF(sg.IS_REPHRASED) AS N_REPHRASED,
+           COUNT_IF(sg.IS_THUMBS_DOWN) AS N_THUMBS_DOWN,
+           AVG(IFF(sg.IS_FAILURE, 1, 0)) AS FAIL_RATE,
+           AVG(sg.AVG_FROZEN) AS AVG_FROZEN_SCORE
+    FROM tc JOIN {{fw}}.V_TRACE_SIGNALS sg ON sg.AGENT_ID = tc.AGENT_ID AND sg.REQUEST_ID = tc.REQUEST_ID
+    GROUP BY 1, 2
+)
+SELECT a.*, c.NAME AS CONCEPT_NAME, c.IS_MODELED,
+       a.N_LOW_BAND / NULLIF(a.N_FROZEN_SCORED, 0)               AS LOW_BAND_RATE,
+       b.BASE_FAIL_RATE,
+       a.FAIL_RATE / NULLIF(b.BASE_FAIL_RATE, 0)                 AS FAILURE_LIFT,
+       a.N_TRACES / NULLIF(b.N_PROD, 0)                          AS PROD_SHARE,
+       COALESCE(ev.N_EVAL_ROWS, 0)                               AS N_EVAL_ROWS,
+       COALESCE(ev.N_EVAL_ROWS, 0) / NULLIF(et.N_ROWS, 0)        AS EVAL_SHARE,
+       (COALESCE(ev.N_EVAL_ROWS, 0) / NULLIF(et.N_ROWS, 0)) / NULLIF(a.N_TRACES / NULLIF(b.N_PROD, 0), 0) AS COVERAGE_RATIO
+FROM agg a
+JOIN base b ON b.AGENT_ID = a.AGENT_ID
+LEFT JOIN ev ON ev.AGENT_ID = a.AGENT_ID AND ev.CONCEPT_ID = a.CONCEPT_ID
+LEFT JOIN ev_total et ON et.AGENT_ID = a.AGENT_ID
+LEFT JOIN {{fw}}.CONCEPTS c ON c.AGENT_ID = a.AGENT_ID AND c.CONCEPT_ID = a.CONCEPT_ID;
+
+-- Escalation candidates: concept has frozen low-band traces AND (lift high OR eval coverage low).
+CREATE OR REPLACE VIEW {{fw}}.V_CANDIDATES AS
+WITH s AS (SELECT AGENT_ID, KEY, VALUE FROM {{fw}}.V_SETTINGS)
+SELECT h.*,
+       h.FAILURE_LIFT >= lf.VALUE::FLOAT                              AS HIGH_LIFT,
+       COALESCE(h.COVERAGE_RATIO, 0) < cv.VALUE::FLOAT                AS LOW_COVERAGE
+FROM {{fw}}.V_CONCEPT_HEALTH h
+JOIN s lf ON lf.AGENT_ID = h.AGENT_ID AND lf.KEY = 'failure_lift_threshold'
+JOIN s cv ON cv.AGENT_ID = h.AGENT_ID AND cv.KEY = 'low_coverage_ratio'
+JOIN s mn ON mn.AGENT_ID = h.AGENT_ID AND mn.KEY = 'escalate_min_traces'
+WHERE h.N_LOW_BAND > 0 AND h.N_TRACES >= mn.VALUE::NUMBER
+  AND (h.FAILURE_LIFT >= lf.VALUE::FLOAT OR COALESCE(h.COVERAGE_RATIO, 0) < cv.VALUE::FLOAT);

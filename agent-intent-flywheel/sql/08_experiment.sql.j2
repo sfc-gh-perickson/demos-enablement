@@ -1,0 +1,540 @@
+-- 08 Experiments: failing concept -> brief (names the fix layer) -> variant (JSON merge patch over the prod spec)
+-- -> new agent version + alias (append-only; prod alias and DEFAULT never move) -> one eval run on the latest dataset
+-- -> RUN_COST (CORTEX_AGENT_USAGE_HISTORY via {{fw}}.TRACE_BASE) -> FRONTIER overall ({{fw}}.CONCEPT_FRONTIER per concept).
+-- Merge patch semantics (RFC 7386): objects merge, arrays and scalars replace, null deletes.
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+
+MERGE INTO {{fw}}.SETTINGS t USING (
+    SELECT KEY, PARSE_JSON(VALUE_JSON) AS VALUE, NOTE FROM VALUES
+      ('correct_threshold', '0.6', 'A score at or above this counts as passed (0.6: the 0.67 "mostly right" judge band passes)'),
+      ('experiment_alias_prefix', '"FW_"', 'Alias prefix for flywheel-created agent versions'),
+      ('eval_metrics', '["answer_correctness","logical_consistency","tool_selection_accuracy"]', 'Built-in metrics per eval run'),
+      ('brief_max_concepts', '3', 'Failing concepts briefed per DRAFT_BRIEFS call')
+    AS v(KEY, VALUE_JSON, NOTE)
+) s ON t.AGENT_ID = '*' AND t.KEY = s.KEY
+WHEN NOT MATCHED THEN INSERT (AGENT_ID, KEY, VALUE, NOTE) VALUES ('*', s.KEY, s.VALUE, s.NOTE);
+
+CREATE STAGE IF NOT EXISTS {{fw}}.CONFIGS COMMENT = 'Generated EXECUTE_AI_EVALUATION configs';
+
+CREATE TABLE IF NOT EXISTS {{fw}}.BRIEFS (
+    AGENT_ID        STRING NOT NULL,
+    BRIEF_ID        STRING NOT NULL DEFAULT UUID_STRING(),
+    CONCEPT_ID      STRING,
+    EVIDENCE        VARIANT,              -- coverage / RF / friction numbers + worst judge reasons (ids, not trace text)
+    FIX_LAYER       STRING,               -- INSTRUCTIONS | TOOLS | SEMANTIC_VIEW | ONTOLOGY | EVAL_ONLY | OUT_OF_SCOPE
+    DIAGNOSIS       STRING,
+    PROPOSED_CHANGE STRING,
+    AUTO_APPLICABLE BOOLEAN,              -- TRUE when the change is an agent-spec patch the flywheel can try itself
+    STATUS          STRING DEFAULT 'drafted', -- drafted | accepted | rejected
+    CREATED_AT      TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, BRIEF_ID)
+);
+
+CREATE TABLE IF NOT EXISTS {{fw}}.VARIANTS (
+    AGENT_ID       STRING NOT NULL,
+    VARIANT_ID     STRING NOT NULL DEFAULT UUID_STRING(),
+    BRIEF_ID       STRING,
+    NAME           STRING,
+    BASE_VERSION   STRING,                -- version whose spec the patch applies to (prod alias at creation)
+    PATCH          VARIANT,               -- JSON merge patch over the agent spec
+    SPEC           VARIANT,               -- resulting full spec (filled when the version is created)
+    VERSION_NAME   STRING,
+    ALIAS          STRING,
+    EVAL_RUN       STRING,
+    DATASET_VERSION NUMBER,
+    STATUS         STRING DEFAULT 'drafted', -- drafted | version_created | evaluating | evaluated | failed
+    NOTE           STRING,
+    CREATED_AT     TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, VARIANT_ID)
+);
+
+CREATE TABLE IF NOT EXISTS {{fw}}.RUN_COST (
+    AGENT_ID            STRING NOT NULL,
+    RUN_NAME            STRING NOT NULL,
+    VARIANT_ID          STRING,
+    ALIAS               STRING,
+    VERSION_NAME        STRING,
+    DATASET_VERSION     NUMBER,
+    N_RECORDS           NUMBER,
+    N_BILLED            NUMBER,
+    CREDITS             FLOAT,
+    CREDITS_PER_REQUEST FLOAT,
+    ANSWER_CORRECTNESS  FLOAT,
+    CORRECT_RATE        FLOAT,
+    CREDITS_PER_CORRECT FLOAT,
+    LOGICAL_CONSISTENCY FLOAT,
+    TOOL_SELECTION      FLOAT,
+    RF_MEAN             FLOAT,
+    P95_MS              FLOAT,
+    COMPUTED_AT         TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, RUN_NAME)
+);
+
+CREATE TABLE IF NOT EXISTS {{fw}}.FRONTIER (
+    AGENT_ID            STRING NOT NULL,
+    RUN_NAME            STRING NOT NULL,
+    VARIANT_ID          STRING,
+    ALIAS               STRING,
+    DATASET_VERSION     NUMBER,
+    CORRECT_RATE        FLOAT,
+    ANSWER_CORRECTNESS  FLOAT,
+    CREDITS_PER_REQUEST FLOAT,
+    IS_PARETO           BOOLEAN,
+    DOMINATED_BY        ARRAY,
+    COMPARABLE_GROUP    STRING,          -- runs are only compared on the same dataset (version or legacy dataset)
+    NOTE                STRING,
+    COMPUTED_AT         TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, RUN_NAME)
+);
+
+-- Suggestions written by Cortex Code (app Improve tab): agent-instruction and semantic-view changes, with evidence.
+ALTER TABLE {{fw}}.BRIEFS ADD COLUMN IF NOT EXISTS SOURCE STRING;       -- FLYWHEEL | COCO
+ALTER TABLE {{fw}}.BRIEFS ADD COLUMN IF NOT EXISTS KIND STRING;         -- instructions | semantic_view
+ALTER TABLE {{fw}}.BRIEFS ADD COLUMN IF NOT EXISTS TITLE STRING;
+ALTER TABLE {{fw}}.BRIEFS ADD COLUMN IF NOT EXISTS CHANGE VARIANT;      -- {target, before, after, ...} per KIND
+ALTER TABLE {{fw}}.BRIEFS ADD COLUMN IF NOT EXISTS BATCH_ID STRING;
+ALTER TABLE {{fw}}.BRIEFS ADD COLUMN IF NOT EXISTS SESSION_ID STRING;   -- Cortex Code session that wrote it
+ALTER TABLE {{fw}}.BRIEFS ADD COLUMN IF NOT EXISTS REVIEWED_AT TIMESTAMP_LTZ;
+
+-- Semantic views created from accepted suggestions: a copy of the original with the change; the original is never altered.
+CREATE TABLE IF NOT EXISTS {{fw}}.SV_COPIES (
+    AGENT_ID     STRING NOT NULL,
+    BRIEF_ID     STRING NOT NULL,
+    SOURCE_SV    STRING,              -- DB.SCHEMA.NAME of the original
+    COPY_SV      STRING,              -- DB.SCHEMA.NAME of the copy
+    DDL          STRING,
+    STATUS       STRING,              -- created | failed
+    ERROR        STRING,
+    CREATED_AT   TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, BRIEF_ID)
+);
+
+-- Pareto lab rounds (app Pareto lab tab): bundles of accepted suggestions x orchestration models, one variant per cell.
+CREATE TABLE IF NOT EXISTS {{fw}}.LAB_ROUNDS (
+    AGENT_ID        STRING NOT NULL,
+    ROUND_ID        STRING NOT NULL,  -- short prefix, e.g. L1; alias = <ROUND_ID>_<name>
+    DATASET_VERSION NUMBER,
+    MATRIX          VARIANT,          -- [{name, bundle: [brief ids], model}]
+    STATUS          STRING,           -- planned | versions_created | piloting | running | done | torn_down
+    PILOT_VARIANT   STRING,
+    WAREHOUSES      ARRAY,
+    NOTE            STRING,
+    CREATED_AT      TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, ROUND_ID)
+);
+ALTER TABLE {{fw}}.VARIANTS ADD COLUMN IF NOT EXISTS ROUND_ID STRING;
+ALTER TABLE {{fw}}.VARIANTS ADD COLUMN IF NOT EXISTS MODEL STRING;
+ALTER TABLE {{fw}}.VARIANTS ADD COLUMN IF NOT EXISTS BUNDLE ARRAY;      -- brief ids applied
+ALTER TABLE {{fw}}.VARIANTS ADD COLUMN IF NOT EXISTS WAREHOUSE STRING;  -- tool warehouse (cost attribution)
+
+------------------------------------------------------------------------------------------------ briefs
+-- Picks the worst concepts from {{fw}}.COVERAGE (low prod RF, friction, uncovered) and drafts one brief each, plus a
+-- variant when the fix is an agent-spec change.
+CREATE OR REPLACE PROCEDURE {{fw}}.DRAFT_BRIEFS(AGENT_ID STRING, MAX_CONCEPTS NUMBER DEFAULT NULL)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json
+
+SCHEMA = {"type": "object", "properties": {
+    "fix_layer": {"type": "string", "enum": ["INSTRUCTIONS", "TOOLS", "SEMANTIC_VIEW", "ONTOLOGY", "EVAL_ONLY", "OUT_OF_SCOPE"]},
+    "diagnosis": {"type": "string"},
+    "proposed_change": {"type": "string"},
+    "variant_name": {"type": "string"},
+    "orchestration_instruction_addition": {"type": "string"},
+    "response_instruction_addition": {"type": "string"}},
+    "required": ["fix_layer", "diagnosis", "proposed_change", "variant_name"]}
+
+def setting(session, a, k, d=None):
+    r = session.sql("SELECT VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ? AND KEY = ?", params=[a, k]).collect()
+    v = json.loads(r[0][0]) if r and r[0][0] is not None else None
+    return d if v is None else v
+
+def run(session, agent_id, max_concepts):
+    session.sql("USE DATABASE {{db}}").collect()
+    n = int(max_concepts or setting(session, agent_id, "brief_max_concepts", 3))
+    model = setting(session, agent_id, "draft_model", "claude-sonnet-4-6")
+    prod_alias = setting(session, agent_id, "prod_alias")
+    worst = session.sql("""
+        SELECT c.*, (COALESCE(1 - c.PROD_RF, 0) + COALESCE(c.PROD_FRICTION_RATE, 0)
+                     + IFF(c.COVERAGE_STATUS IN ('UNCOVERED', 'UNDER'), 0.25, 0)) * LN(1 + c.PROD_TRACES) AS PRIORITY
+        FROM {{fw}}.COVERAGE c
+        WHERE c.AGENT_ID = ? AND c.PROD_TRACES >= 2 AND c.LAYER IN ('business', 'intent_type', 'capability')
+          AND NOT EXISTS (SELECT 1 FROM {{fw}}.BRIEFS b WHERE b.AGENT_ID = c.AGENT_ID AND b.CONCEPT_ID = c.CONCEPT_ID
+                          AND b.STATUS <> 'rejected' AND b.CREATED_AT >= DATEADD(day, -7, CURRENT_TIMESTAMP()))
+        ORDER BY PRIORITY DESC NULLS LAST LIMIT ?""", params=[agent_id, n]).collect()
+    ctx = session.sql("""SELECT * FROM {{fw}}.V_VERSION_CONTEXT WHERE AGENT_ID = ?
+                         ORDER BY IFF(ALIAS = ?, 0, 1), VERSION_NAME DESC LIMIT 1""", params=[agent_id, prod_alias]).collect()[0]
+    out = []
+    for w in worst:
+        reasons = session.sql("""SELECT LISTAGG(s.METRIC || '=' || s.SCORE || ': ' || LEFT(s.REASON, 300), '\n') FROM (
+                SELECT s.* FROM {{fw}}.SCORES s
+                JOIN {{fw}}.TRACE_CONCEPT tc ON tc.AGENT_ID = s.AGENT_ID AND tc.REQUEST_ID = s.REQUEST_ID
+                WHERE s.AGENT_ID = ? AND tc.CONCEPT_ID = ? AND tc.SOURCE = 'PROD' AND s.SCORE <= 0.5
+                ORDER BY s.SCORE LIMIT 8) s""", params=[agent_id, w["CONCEPT_ID"]]).collect()[0][0]
+        evidence = {k: w[k] for k in ("PROD_TRACES", "PROD_SHARE", "EVAL_ROWS", "COVERAGE_RATIO", "PROD_RF", "EVAL_RF",
+                                      "RF_DRIFT", "EVAL_CORRECTNESS", "PROD_FRICTION_RATE", "COVERAGE_STATUS", "IS_MODELED")}
+        prompt = f"""You are improving a Cortex Agent. One intent concept is failing in production. Name the layer where the
+fix belongs and the smallest change. Layers: INSTRUCTIONS (agent orchestration/response instructions), TOOLS (tool
+descriptions/selection), SEMANTIC_VIEW (metric/dimension/synonym/VQR missing or wrong), ONTOLOGY (definition missing),
+EVAL_ONLY (agent is fine, eval coverage is the gap), OUT_OF_SCOPE (agent should decline consistently).
+If the fix is INSTRUCTIONS or OUT_OF_SCOPE, write the exact sentence(s) to ADD to the orchestration (or response)
+instructions; never restate existing instructions. Otherwise leave the instruction additions empty.
+
+Concept: {w['CONCEPT_ID']} ({w['LAYER']}) {w['CONCEPT_NAME'] or ''} modeled={w['IS_MODELED']}
+Evidence: {json.dumps(evidence, default=float)}
+Worst reference-free judge verdicts on its production traces:
+{reasons or '(none)'}
+
+Current agent instructions:
+{ctx['INSTRUCTIONS']}
+Tools: {ctx['TOOLS_BLOCK']}
+Semantic model: {ctx['SV_OUTLINE'][:6000]}
+Business rules: {ctx['RULES_BLOCK']}"""
+        fmt = json.dumps({"type": "json", "schema": SCHEMA})
+        d = json.loads(session.sql("SELECT AI_COMPLETE(model => ?, prompt => ?, response_format => PARSE_JSON(?))::STRING",
+                                   params=[model, prompt, fmt]).collect()[0][0])
+        orch, resp = (d.get("orchestration_instruction_addition") or "").strip(), (d.get("response_instruction_addition") or "").strip()
+        patch = None
+        if d["fix_layer"] in ("INSTRUCTIONS", "OUT_OF_SCOPE") and (orch or resp):
+            spec = session.sql("SELECT SPEC FROM {{fw}}.AGENT_VERSIONS WHERE AGENT_ID = ? AND VERSION_NAME = ?",
+                               params=[agent_id, ctx["VERSION_NAME"]]).collect()[0][0]
+            spec = json.loads(spec) if isinstance(spec, str) else spec
+            ins = dict((spec or {}).get("instructions") or {})
+            patch = {"instructions": {}}
+            if orch:
+                patch["instructions"]["orchestration"] = ((ins.get("orchestration") or "").rstrip() + " " + orch).strip()
+            if resp:
+                patch["instructions"]["response"] = ((ins.get("response") or "").rstrip() + " " + resp).strip()
+        bid = session.sql("SELECT UUID_STRING()").collect()[0][0]
+        session.sql("""INSERT INTO {{fw}}.BRIEFS (AGENT_ID, BRIEF_ID, CONCEPT_ID, EVIDENCE, FIX_LAYER, DIAGNOSIS, PROPOSED_CHANGE, AUTO_APPLICABLE)
+                       SELECT ?, ?, ?, PARSE_JSON(?), ?, ?, ?, ?""",
+                    params=[agent_id, bid, w["CONCEPT_ID"], json.dumps(evidence, default=float), d["fix_layer"], d["diagnosis"],
+                            d["proposed_change"], patch is not None]).collect()
+        vid = None
+        if patch:
+            vid = session.sql("SELECT UUID_STRING()").collect()[0][0]
+            session.sql("""INSERT INTO {{fw}}.VARIANTS (AGENT_ID, VARIANT_ID, BRIEF_ID, NAME, BASE_VERSION, PATCH, NOTE)
+                           SELECT ?, ?, ?, ?, ?, PARSE_JSON(?), ?""",
+                        params=[agent_id, vid, bid, (d.get("variant_name") or w["CONCEPT_ID"])[:60], ctx["VERSION_NAME"],
+                                json.dumps(patch), f"fix {w['CONCEPT_ID']} via {d['fix_layer']}"]).collect()
+        out.append({"concept": w["CONCEPT_ID"], "fix_layer": d["fix_layer"], "brief_id": bid, "variant_id": vid})
+    return {"briefs": out}
+$$;
+
+------------------------------------------------------------------------------------------------ versions
+-- Creates a new committed agent version from BASE spec + PATCH and gives it alias <prefix><n>. Append-only: never
+-- drops versions; the DEFAULT version is re-pinned to what it was, so production traffic does not move.
+CREATE OR REPLACE PROCEDURE {{fw}}.CREATE_VARIANT_VERSION(AGENT_ID STRING, VARIANT_ID STRING)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json, re
+
+def merge_patch(target, patch):
+    if not isinstance(patch, dict):
+        return patch
+    out = dict(target) if isinstance(target, dict) else {}
+    for k, v in patch.items():
+        if v is None:
+            out.pop(k, None)
+        else:
+            out[k] = merge_patch(out.get(k), v)
+    return out
+
+def setting(session, a, k, d=None):
+    r = session.sql("SELECT VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ? AND KEY = ?", params=[a, k]).collect()
+    v = json.loads(r[0][0]) if r and r[0][0] is not None else None
+    return d if v is None else v
+
+def describe(session, fqn):
+    r = session.sql(f"DESCRIBE AGENT {fqn}").collect()[0].as_dict()
+    return {k.lower(): v for k, v in r.items()}
+
+def run(session, agent_id, variant_id):
+    session.sql("USE DATABASE {{db}}").collect()
+    v = session.sql("SELECT * FROM {{fw}}.VARIANTS WHERE AGENT_ID = ? AND VARIANT_ID = ?", params=[agent_id, variant_id]).collect()
+    if not v:
+        return {"ok": False, "error": "unknown variant"}
+    v = v[0]
+    if v["VERSION_NAME"]:
+        return {"ok": True, "version_name": v["VERSION_NAME"], "alias": v["ALIAS"], "note": "already created"}
+    fqn = agent_id
+    if not re.match(r"^[A-Z0-9_$]+\.[A-Z0-9_$]+\.[A-Z0-9_$]+$", fqn):
+        return {"ok": False, "error": "agent id must be an unquoted DB.SCHEMA.NAME"}
+    versions = [r.as_dict() for r in session.sql(f"SHOW VERSIONS IN AGENT {fqn}").collect()]
+    if any(str(x.get("name", "")).upper() == "LIVE" for x in versions):
+        return {"ok": False, "error": "agent has an uncommitted LIVE version; not touching someone else's work"}
+    base = session.sql("SELECT SPEC FROM {{fw}}.AGENT_VERSIONS WHERE AGENT_ID = ? AND VERSION_NAME = ?",
+                       params=[agent_id, v["BASE_VERSION"]]).collect()
+    if not base:
+        return {"ok": False, "error": f"base version {v['BASE_VERSION']} not in {{fw}}.AGENT_VERSIONS"}
+    base_spec = json.loads(base[0][0]) if isinstance(base[0][0], str) else base[0][0]
+    patch = json.loads(v["PATCH"]) if isinstance(v["PATCH"], str) else v["PATCH"]
+    spec = merge_patch(base_spec, patch)
+    body = json.dumps(spec)
+    dq = "$" * 2
+    if dq in body:
+        return {"ok": False, "error": "spec contains a dollar-quote delimiter"}
+    d0 = describe(session, fqn)
+    default_before = d0.get("default_version_name")
+    before = set(json.loads(d0["versions"]))
+    # a dynamic default (LAST) would silently move to the new variant: pin it to the version it resolves to today
+    if default_before and not re.match(r"^VERSION\$[0-9]+$", default_before):
+        resolved = (json.loads(d0.get("aliases") or "{}") or {}).get(default_before.upper())
+        if resolved and re.match(r"^VERSION\$[0-9]+$", resolved):
+            default_before = resolved
+    label = f"flywheel variant {v['NAME']}".replace("'", "''")[:200]
+    try:
+        session.sql(f"ALTER AGENT {fqn} ADD LIVE VERSION FROM LAST").collect()
+        session.sql(f"ALTER AGENT {fqn} MODIFY LIVE VERSION SET SPECIFICATION = {dq}{body}{dq}").collect()
+        session.sql(f"ALTER AGENT {fqn} COMMIT COMMENT = '{label}'").collect()
+    except Exception as e:
+        session.sql("UPDATE {{fw}}.VARIANTS SET STATUS = 'failed', NOTE = ? WHERE AGENT_ID = ? AND VARIANT_ID = ?",
+                    params=[str(e)[:500], agent_id, variant_id]).collect()
+        return {"ok": False, "error": str(e)[:500]}
+    d1 = describe(session, fqn)
+    new = sorted(set(json.loads(d1["versions"])) - before, key=lambda n: int(re.sub(r"\D", "", n) or 0))
+    if not new or not re.match(r"^VERSION\$[0-9]+$", new[-1]):
+        return {"ok": False, "error": "could not identify the committed version"}
+    vname = new[-1]
+    if default_before and re.match(r"^VERSION\$[0-9]+$", default_before) and d1.get("default_version_name") != default_before:
+        session.sql(f"ALTER AGENT {fqn} SET DEFAULT_VERSION = '{default_before}'").collect()
+    # lab variants are named <round>_<name> (agent-pareto-lab convention); others keep the FW_<n> prefix
+    if v["ROUND_ID"] and v["NAME"] and re.match(r"^[A-Za-z0-9_]+$", f"{v['ROUND_ID']}_{v['NAME']}"):
+        alias = f"{v['ROUND_ID']}_{v['NAME']}".upper()
+    else:
+        alias = f"{setting(session, agent_id, 'experiment_alias_prefix', 'FW_')}{int(re.sub(r'[^0-9]', '', vname))}"
+    session.sql(f"ALTER AGENT {fqn} MODIFY VERSION {vname} SET ALIAS = {alias}").collect()
+    session.sql("""MERGE INTO {{fw}}.AGENT_VERSIONS t USING (SELECT ? AS V) s ON t.AGENT_ID = ? AND t.VERSION_NAME = s.V
+        WHEN NOT MATCHED THEN INSERT (AGENT_ID, VERSION_NAME, ALIAS, ALIASES, IS_DEFAULT, CREATED_ON, COMMENT, SPEC,
+                                      ORCHESTRATION_INSTRUCTIONS, RESPONSE_INSTRUCTIONS, ORIGIN)
+        VALUES (?, s.V, ?, ARRAY_CONSTRUCT(?), FALSE, CURRENT_TIMESTAMP(), ?, PARSE_JSON(?), ?, ?, 'EXPERIMENT')""",
+        params=[vname, agent_id, agent_id, alias, alias, label, body,
+                (spec.get("instructions") or {}).get("orchestration") or "",
+                (spec.get("instructions") or {}).get("response") or ""]).collect()
+    session.sql("""INSERT INTO {{fw}}.TOOLS (AGENT_ID, VERSION_NAME, TOOL_NAME, TOOL_TYPE, DESCRIPTION, RESOURCE, RESOURCE_FQN)
+                   SELECT AGENT_ID, ?, TOOL_NAME, TOOL_TYPE, DESCRIPTION, RESOURCE, RESOURCE_FQN FROM {{fw}}.TOOLS
+                   WHERE AGENT_ID = ? AND VERSION_NAME = ?
+                     AND NOT EXISTS (SELECT 1 FROM {{fw}}.TOOLS x WHERE x.AGENT_ID = ? AND x.VERSION_NAME = ?)""",
+                params=[vname, agent_id, v["BASE_VERSION"], agent_id, vname]).collect()
+    session.sql("""UPDATE {{fw}}.VARIANTS SET SPEC = PARSE_JSON(?), VERSION_NAME = ?, ALIAS = ?, STATUS = 'version_created'
+                   WHERE AGENT_ID = ? AND VARIANT_ID = ?""", params=[body, vname, alias, agent_id, variant_id]).collect()
+    return {"ok": True, "version_name": vname, "alias": alias, "default_version": default_before}
+$$;
+
+------------------------------------------------------------------------------------------------ eval runs
+-- Starts one EXECUTE_AI_EVALUATION run for an alias (variant alias or an existing alias such as the prod alias) on a
+-- registered dataset version (NULL = latest). Non-blocking; {{fw}}.COMPUTE polls status.
+-- CUSTOM_METRICS: YAML lines (one "  - name: ..." entry per promoted flywheel judge) appended to the metrics list.
+DROP PROCEDURE IF EXISTS {{fw}}.START_EVAL(STRING, STRING, NUMBER, STRING);
+CREATE OR REPLACE PROCEDURE {{fw}}.START_EVAL(AGENT_ID STRING, ALIAS STRING, DATASET_VERSION NUMBER DEFAULT NULL,
+                                                VARIANT_ID STRING DEFAULT NULL, CUSTOM_METRICS STRING DEFAULT NULL)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import datetime, io, json, re
+
+def setting(session, a, k, d=None):
+    r = session.sql("SELECT VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ? AND KEY = ?", params=[a, k]).collect()
+    v = json.loads(r[0][0]) if r and r[0][0] is not None else None
+    return d if v is None else v
+
+def run(session, agent_id, alias, dataset_version, variant_id, custom_metrics=None):
+    session.sql("USE DATABASE {{db}}").collect()
+    if not re.match(r"^[A-Za-z0-9_$]+$", alias or ""):
+        return {"ok": False, "error": "bad alias"}
+    if not re.match(r"^[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+$", agent_id or ""):
+        return {"ok": False, "error": "agent must be DATABASE.SCHEMA.AGENT_NAME"}
+    # custom metrics are YAML list items under metrics: each item starts '  - name: "fw_<metric>_v<n>"' and every other
+    # line is indented deeper, so the block cannot add or override top-level keys of the eval config
+    if custom_metrics:
+        lines = [ln for ln in custom_metrics.rstrip("\n").split("\n")]
+        bad = [ln for ln in lines if ln.strip() and not (re.match(r'^  - name: "fw_[a-z0-9_]+_v[0-9]+"$', ln) or ln.startswith("    "))]
+        if bad or not re.match(r'^  - name: "fw_', lines[0]):
+            return {"ok": False, "error": f"custom metrics block is not a list of fw_ metrics: {(bad or lines)[0][:80]}"}
+    q = "SELECT DATASET_VERSION, DATASET_NAME FROM {{fw}}.DATASET_VERSIONS WHERE AGENT_ID = ? AND DATASET_NAME IS NOT NULL"
+    p = [agent_id]
+    if dataset_version:
+        q += " AND DATASET_VERSION = ?"
+        p.append(int(dataset_version))
+    ds = session.sql(q + " ORDER BY DATASET_VERSION DESC LIMIT 1", params=p).collect()
+    if not ds:
+        return {"ok": False, "error": "no registered dataset version ({{fw}}.SEED_V1 / {{fw}}.REGISTER_VERSION)"}
+    dv, dsname = int(ds[0][0]), ds[0][1]
+    metrics = [m for m in setting(session, agent_id, "eval_metrics", ["answer_correctness", "logical_consistency"])
+               if re.match(r"^[a-z_]+$", str(m))]
+    tag = datetime.datetime.utcnow().strftime("%m%d%H%M%S")
+    run_name = f"fw{tag}_{alias.upper()}_D{dv}"
+    cfg = (f'evaluation:\n  agent_params:\n    agent_name: "{agent_id}"\n    agent_type: "CORTEX AGENT"\n'
+           f'    agent_version: "{alias.upper()}"\n  run_params:\n    label: "flywheel {alias.upper()} d{dv}"\n'
+           f'    description: "agent-intent-flywheel eval run"\n  source_metadata:\n    type: "dataset"\n'
+           f'    dataset_name: "{dsname}"\nmetrics:\n' + "".join(f'  - name: "{m}"\n' for m in metrics)
+           + ((custom_metrics.rstrip("\n") + "\n") if custom_metrics else ""))
+    custom = re.findall(r'^  - name: "(fw_[a-z0-9_]+_v[0-9]+)"', custom_metrics or "", re.M)
+    slug = re.sub(r"[^A-Z0-9]+", "_", agent_id.upper()).strip("_")
+    path = f"@{{db}}.{{fw}}.CONFIGS/{slug}/{run_name}.yaml"
+    session.file.put_stream(io.BytesIO(cfg.encode()), path, auto_compress=False, overwrite=True)
+    try:
+        session.sql(f"CALL EXECUTE_AI_EVALUATION('START', OBJECT_CONSTRUCT('run_name', '{run_name}'), '{path}')").collect()
+    except Exception as e:
+        if variant_id:
+            session.sql("UPDATE {{fw}}.VARIANTS SET STATUS = 'failed', NOTE = ? WHERE AGENT_ID = ? AND VARIANT_ID = ?",
+                        params=[str(e)[:500], agent_id, variant_id]).collect()
+        return {"ok": False, "error": str(e)[:800], "config": path}
+    session.sql("""INSERT INTO {{fw}}.RUNS (AGENT_ID, RUN_NAME, DATASET_VERSION, ALIAS, VARIANT_ID, STARTED_AT, STATUS, CONFIG, ORIGIN)
+                   SELECT ?, ?, ?, ?, NULLIF(?, ''), CURRENT_TIMESTAMP(), 'STARTED', PARSE_JSON(?), 'FLYWHEEL'""",
+                params=[agent_id, run_name, dv, alias.upper(), variant_id or "",
+                        json.dumps({"config_path": path, "dataset": dsname, "metrics": metrics, "custom_metrics": custom})]).collect()
+    if variant_id:
+        session.sql("""UPDATE {{fw}}.VARIANTS SET EVAL_RUN = ?, DATASET_VERSION = ?, STATUS = 'evaluating'
+                       WHERE AGENT_ID = ? AND VARIANT_ID = ?""", params=[run_name, dv, agent_id, variant_id]).collect()
+    return {"ok": True, "run_name": run_name, "dataset_version": dv, "config": path, "custom_metrics": custom}
+$$;
+
+-- Convenience: create versions + start evals for every drafted variant (one eval per variant).
+CREATE OR REPLACE PROCEDURE {{fw}}.RUN_VARIANTS(AGENT_ID STRING, MAX_VARIANTS NUMBER DEFAULT 3)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json
+
+def as_obj(v):
+    return json.loads(v) if isinstance(v, str) else v
+
+def run(session, agent_id, max_variants):
+    session.sql("USE DATABASE {{db}}").collect()
+    rows = session.sql("""SELECT VARIANT_ID FROM {{fw}}.VARIANTS WHERE AGENT_ID = ? AND STATUS IN ('drafted', 'version_created')
+                          ORDER BY CREATED_AT LIMIT ?""", params=[agent_id, int(max_variants)]).collect()
+    out = []
+    for r in rows:
+        c = as_obj(session.call("{{fw}}.CREATE_VARIANT_VERSION", agent_id, r[0]))
+        if not c.get("ok"):
+            out.append({"variant_id": r[0], "error": c.get("error")})
+            continue
+        e = as_obj(session.call("{{fw}}.START_EVAL", agent_id, c["alias"], None, r[0]))
+        out.append({"variant_id": r[0], "alias": c["alias"], "version": c["version_name"], "eval": e})
+    # Variants are only comparable to a baseline on the same dataset version: make sure the prod alias has one.
+    baseline = None
+    dvs = {o["eval"].get("dataset_version") for o in out if isinstance(o.get("eval"), dict) and o["eval"].get("ok")}
+    pa = session.sql("SELECT VALUE::STRING FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ? AND KEY = 'prod_alias'", params=[agent_id]).collect()
+    for dv in dvs:
+        have = session.sql("SELECT COUNT(*) FROM {{fw}}.RUNS WHERE AGENT_ID = ? AND ALIAS = ? AND DATASET_VERSION = ? AND STATUS <> 'FAILED'",
+                           params=[agent_id, pa[0][0].upper(), dv]).collect()[0][0] if pa else 1
+        if not have:
+            baseline = as_obj(session.call("{{fw}}.START_EVAL", agent_id, pa[0][0], dv, None))
+    return {"variants": out, "baseline": baseline}
+$$;
+
+------------------------------------------------------------------------------------------------ cost + frontier
+-- Polls STARTED runs, links records, refreshes billing, then rebuilds RUN_COST and the overall FRONTIER.
+-- Frontier: maximize correct rate, minimize credits per request; runs compared only on the same dataset.
+CREATE OR REPLACE PROCEDURE {{fw}}.COMPUTE(AGENT_ID STRING)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json
+
+def setting(session, a, k, d=None):
+    r = session.sql("SELECT VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ? AND KEY = ?", params=[a, k]).collect()
+    v = json.loads(r[0][0]) if r and r[0][0] is not None else None
+    return d if v is None else v
+
+def run(session, agent_id):
+    session.sql("USE DATABASE {{db}}").collect()
+    statuses = {}
+    for r in session.sql("SELECT RUN_NAME, CONFIG:config_path::STRING FROM {{fw}}.RUNS WHERE AGENT_ID = ? AND STATUS = 'STARTED'",
+                         params=[agent_id]).collect():
+        try:
+            s = session.sql(f"CALL EXECUTE_AI_EVALUATION('STATUS', OBJECT_CONSTRUCT('run_name', '{r[0]}'), '{r[1]}')").collect()
+            txt = json.dumps([x.as_dict() for x in s], default=str).upper()
+        except Exception as e:
+            txt = "ERROR " + str(e)[:200].upper()
+        new = "COMPLETED" if "COMPLETED" in txt and "IN_PROGRESS" not in txt else ("FAILED" if "FAILED" in txt else "STARTED")
+        statuses[r[0]] = new
+        if new != "STARTED":
+            session.sql("UPDATE {{fw}}.RUNS SET STATUS = ? WHERE AGENT_ID = ? AND RUN_NAME = ?", params=[new, agent_id, r[0]]).collect()
+            session.sql("UPDATE {{fw}}.VARIANTS SET STATUS = IFF(? = 'COMPLETED', 'evaluated', 'failed') WHERE AGENT_ID = ? AND EVAL_RUN = ?",
+                        params=[new, agent_id, r[0]]).collect()
+    session.call("{{fw}}.LINK_RUNS", agent_id)
+    session.call("{{fw}}.REFRESH_BASE", agent_id, False)
+    thr = float(setting(session, agent_id, "correct_threshold", 0.6))
+    session.sql("DELETE FROM {{fw}}.RUN_COST WHERE AGENT_ID = ?", params=[agent_id]).collect()
+    session.sql("""INSERT INTO {{fw}}.RUN_COST (AGENT_ID, RUN_NAME, VARIANT_ID, ALIAS, VERSION_NAME, DATASET_VERSION, N_RECORDS,
+            N_BILLED, CREDITS, CREDITS_PER_REQUEST, ANSWER_CORRECTNESS, CORRECT_RATE, CREDITS_PER_CORRECT, LOGICAL_CONSISTENCY,
+            TOOL_SELECTION, RF_MEAN, P95_MS)
+        WITH rec AS (
+            SELECT rr.AGENT_ID, rr.RUN_NAME, rr.REQUEST_ID, b.CREDITS, b.DURATION_MS, j.RF_MEAN,
+                   MAX(IFF(s.METRIC = 'answer_correctness', s.SCORE, NULL)) AS AC,
+                   MAX(IFF(s.METRIC = 'logical_consistency', s.SCORE, NULL)) AS LC,
+                   MAX(IFF(s.METRIC = 'tool_selection_accuracy', s.SCORE, NULL)) AS TS
+            FROM {{fw}}.RUN_RESULTS rr
+            LEFT JOIN {{fw}}.TRACE_BASE b ON b.AGENT_ID = rr.AGENT_ID AND b.REQUEST_ID = rr.REQUEST_ID
+            LEFT JOIN {{fw}}.TRACE_JUDGE j ON j.AGENT_ID = rr.AGENT_ID AND j.REQUEST_ID = rr.REQUEST_ID
+            LEFT JOIN {{fw}}.RUN_SCORES s ON s.AGENT_ID = rr.AGENT_ID AND s.RUN_NAME = rr.RUN_NAME AND s.REQUEST_ID = rr.REQUEST_ID
+            WHERE rr.AGENT_ID = ?
+            GROUP BY 1, 2, 3, 4, 5, 6
+        )
+        SELECT r.AGENT_ID, r.RUN_NAME, ru.VARIANT_ID, ru.ALIAS, ru.VERSION_NAME, ru.DATASET_VERSION, COUNT(*),
+               COUNT(r.CREDITS), SUM(r.CREDITS), AVG(r.CREDITS),
+               AVG(r.AC), AVG(IFF(r.AC >= ?, 1, 0)), SUM(r.CREDITS) / NULLIF(COUNT_IF(r.AC >= ?), 0),
+               AVG(r.LC), AVG(r.TS), AVG(r.RF_MEAN), APPROX_PERCENTILE(r.DURATION_MS, 0.95)
+        FROM rec r JOIN {{fw}}.RUNS ru ON ru.AGENT_ID = r.AGENT_ID AND ru.RUN_NAME = r.RUN_NAME
+        GROUP BY 1, 2, 3, 4, 5, 6""", params=[agent_id, thr, thr]).collect()
+    # Runs that predate the flywheel carry no dataset version; they share the legacy group (same source eval set).
+    rows = [x.as_dict() for x in session.sql("""SELECT rc.*, COALESCE('v' || rc.DATASET_VERSION, 'legacy') AS GRP
+            FROM {{fw}}.RUN_COST rc WHERE rc.AGENT_ID = ? AND rc.ANSWER_CORRECTNESS IS NOT NULL""", params=[agent_id]).collect()]
+    session.sql("DELETE FROM {{fw}}.FRONTIER WHERE AGENT_ID = ?", params=[agent_id]).collect()
+    for a in rows:
+        dom = [b["RUN_NAME"] for b in rows if b["RUN_NAME"] != a["RUN_NAME"] and b["GRP"] == a["GRP"]
+               and b["CORRECT_RATE"] >= a["CORRECT_RATE"]
+               and (b["CREDITS_PER_REQUEST"] or 1e9) <= (a["CREDITS_PER_REQUEST"] or 1e9)
+               and (b["CORRECT_RATE"] > a["CORRECT_RATE"] or (b["CREDITS_PER_REQUEST"] or 1e9) < (a["CREDITS_PER_REQUEST"] or 1e9))]
+        note = "single run per variant: no confidence interval" + ("" if a["N_BILLED"] == a["N_RECORDS"] else
+                                                                  f"; billing partial ({a['N_BILLED']}/{a['N_RECORDS']})")
+        session.sql("""INSERT INTO {{fw}}.FRONTIER (AGENT_ID, RUN_NAME, VARIANT_ID, ALIAS, DATASET_VERSION, CORRECT_RATE,
+                         ANSWER_CORRECTNESS, CREDITS_PER_REQUEST, IS_PARETO, DOMINATED_BY, COMPARABLE_GROUP, NOTE)
+                       SELECT ?, ?, NULLIF(?, ''), ?, NULLIF(?, -1), ?, ?, TRY_TO_DOUBLE(?), ?, PARSE_JSON(?), ?, ?""",
+                    params=[agent_id, a["RUN_NAME"], a["VARIANT_ID"] or "", a["ALIAS"],
+                            a["DATASET_VERSION"] if a["DATASET_VERSION"] is not None else -1,
+                            a["CORRECT_RATE"], a["ANSWER_CORRECTNESS"],
+                            "" if a["CREDITS_PER_REQUEST"] is None else str(a["CREDITS_PER_REQUEST"]),
+                            not dom, json.dumps(dom), a["GRP"], note]).collect()
+    pareto = [a["RUN_NAME"] for a in rows if not any(
+        b["RUN_NAME"] != a["RUN_NAME"] and b["GRP"] == a["GRP"] and b["CORRECT_RATE"] >= a["CORRECT_RATE"]
+        and (b["CREDITS_PER_REQUEST"] or 1e9) <= (a["CREDITS_PER_REQUEST"] or 1e9)
+        and (b["CORRECT_RATE"] > a["CORRECT_RATE"] or (b["CREDITS_PER_REQUEST"] or 1e9) < (a["CREDITS_PER_REQUEST"] or 1e9))
+        for b in rows)]
+    return {"run_status": statuses, "runs_costed": len(rows), "pareto": pareto}
+$$;
+
+-- Promotions: a lab variant committed again on production's warehouses and made production. Kept for rollback.
+CREATE TABLE IF NOT EXISTS {{fw}}.PROMOTIONS (
+    AGENT_ID STRING, PROMOTION_ID STRING DEFAULT UUID_STRING(), VARIANT_ID STRING, FROM_ALIAS STRING, FROM_DEFAULT STRING,
+    TO_ALIAS STRING, TO_VERSION STRING, EVAL_RUN STRING, CREATED_AT TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(), ROLLED_BACK_AT TIMESTAMP_LTZ);

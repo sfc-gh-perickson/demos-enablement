@@ -1,0 +1,294 @@
+-- {{fw}}.BOOTSTRAP_AGENT(fqn, force_draft):
+--   1. DESCRIBE AGENT + SHOW VERSIONS -> {{fw}}.AGENTS, {{fw}}.AGENT_VERSIONS, {{fw}}.TOOLS
+--   2. Tool semantic views -> DESCRIBE SEMANTIC VIEW -> {{fw}}.SV_MEMBERS, {{fw}}.VQRS
+--   3. AI_COMPLETE drafts CONTEXT personas / taxonomy / business rules / out-of-scope (status 'drafted')
+--   4. Seeds ONTOLOGY three layers (business, intent_type, capability) + links, then AI_EMBED -> CONCEPT_EMB
+-- Read-only on the target agent. Re-runnable: config is refreshed; drafted context/ontology rows are only
+-- (re)drafted when absent or force_draft = TRUE, and confirmed rows are never overwritten.
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+
+CREATE OR REPLACE PROCEDURE {{fw}}.BOOTSTRAP_AGENT(FQN STRING, FORCE_DRAFT BOOLEAN DEFAULT FALSE)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json, re
+
+INTENT_TYPES = [
+    ("type.lookup",    "Lookup",       "Single number or fact for a metric over a window."),
+    ("type.breakdown", "Breakdown",    "Metric split by one or more dimensions."),
+    ("type.trend",     "Trend",        "Metric over time, period over period, growth."),
+    ("type.compare",   "Compare",      "Compare two segments, periods, or definitions."),
+    ("type.rank",      "Rank / top-N", "Top or bottom entities by a metric."),
+    ("type.list",      "List records", "List individual records matching filters."),
+    ("type.define",    "Definition",   "What a metric or term means / how it is calculated."),
+    ("type.explain",   "Explain / why","Why a number changed or root-cause."),
+    ("type.forecast",  "Forecast",     "Projection or what-if."),
+    ("type.action",    "Action / recommendation", "Asks the agent to recommend an action or decision, not just report a number."),
+]
+
+def q(session, sql, params=None):
+    return session.sql(sql, params=params).collect() if params else session.sql(sql).collect()
+
+def ident(s):
+    return '"' + s.replace('"', '""') + '"'
+
+def complete_json(session, model, prompt, schema, errors):
+    fmt = json.dumps({"type": "json", "schema": schema})
+    r = q(session, "SELECT AI_COMPLETE(?, ?, PARSE_JSON(?), PARSE_JSON(?)) AS R",
+          [model, prompt, json.dumps({"max_tokens": 16000, "temperature": 0.2}), fmt])[0]["R"]
+    try:
+        v = json.loads(r)
+        return json.loads(v) if isinstance(v, str) else v
+    except Exception as e:
+        errors.append(f"unparseable AI_COMPLETE output ({len(r or '')} chars): {e}: {(r or '')[:300]}")
+        return {}
+
+def slug(s):
+    return re.sub(r"[^a-z0-9]+", "_", (s or "").lower()).strip("_")[:60]
+
+def run(session, FQN, FORCE_DRAFT):
+    parts = [p.strip('"').upper() for p in FQN.split(".")]
+    if len(parts) != 3:
+        raise ValueError("FQN must be DB.SCHEMA.NAME")
+    adb, asch, aname = parts
+    agent_id = f"{adb}.{asch}.{aname}"
+    qname = ".".join(ident(p) for p in parts)
+    out = {"agent_id": agent_id}
+    q(session, "USE DATABASE {{db}}")
+    if not q(session, "SELECT {{fw}}.IN_SCOPE(?)", [agent_id])[0][0]:
+        sc = json.loads(q(session, "SELECT {{fw}}.SCOPE()")[0][0] or "{}")
+        raise ValueError(f"agent {agent_id} is outside this install (scope {'.'.join(p for p in (sc.get('db') or '{{db}}', sc.get('schema')) if p)})")
+
+    # ---------------------------------------------------------------- 1. agent + versions
+    d = q(session, f"DESCRIBE AGENT {qname}")[0].as_dict()
+    aliases = json.loads(d.get("aliases") or "{}")
+    default_version = d.get("default_version_name")
+    settings = {r["KEY"]: json.loads(r["VALUE"]) for r in q(session,
+        "SELECT KEY, VALUE FROM {{fw}}.SETTINGS WHERE AGENT_ID IN ('*', ?) ORDER BY IFF(AGENT_ID='*',0,1)", [agent_id])}
+    prod_alias = settings.get("prod_alias")
+    if prod_alias not in aliases:
+        prod_alias = next((a for a, v in aliases.items() if v == default_version and a not in ("DEFAULT", "LAST", "FIRST")), "DEFAULT")
+
+    q(session, """MERGE INTO {{fw}}.AGENTS t USING (SELECT ? AGENT_ID, ? D, ? S, ? N, ? DV, ? PA, PARSE_JSON(?) NOTES) s
+        ON t.AGENT_ID = s.AGENT_ID
+        WHEN MATCHED THEN UPDATE SET DEFAULT_VERSION = s.DV, PROD_ALIAS = s.PA, NOTES = s.NOTES, BOOTSTRAPPED_AT = CURRENT_TIMESTAMP()
+        WHEN NOT MATCHED THEN INSERT (AGENT_ID, AGENT_DB, AGENT_SCHEMA, AGENT_NAME, DISPLAY_NAME, DEFAULT_VERSION, PROD_ALIAS, NOTES)
+             VALUES (s.AGENT_ID, s.D, s.S, s.N, s.N, s.DV, s.PA, s.NOTES)""",
+      [agent_id, adb, asch, aname, default_version, prod_alias, json.dumps({"comment": d.get("comment"), "aliases": aliases})])
+    q(session, "CALL {{fw}}.REBUILD_OBS()")   # V_RAW_EVENTS gets this agent's branch
+
+    versions = [r.as_dict() for r in q(session, f"SHOW VERSIONS IN AGENT {qname}")]
+    by_version = {}
+    for a, v in aliases.items():
+        if a not in ("DEFAULT", "FIRST", "LAST"):
+            by_version.setdefault(v, []).append(a)
+    q(session, "DELETE FROM {{fw}}.AGENT_VERSIONS WHERE AGENT_ID = ? AND ORIGIN = 'INTROSPECTED'", [agent_id])
+    q(session, "DELETE FROM {{fw}}.TOOLS WHERE AGENT_ID = ?", [agent_id])
+    sv_fqns, tool_rows = set(), []
+    # Versions created by experiments keep their EXPERIMENT row; re-inserting them would duplicate VERSION_NAME.
+    experimental = {r[0] for r in session.sql("SELECT VERSION_NAME FROM {{fw}}.AGENT_VERSIONS WHERE AGENT_ID = ? AND ORIGIN = 'EXPERIMENT'",
+                                               params=[agent_id]).collect()}
+    for v in versions:
+        spec = json.loads(v.get("agent_spec") or "{}")
+        name = v["name"]
+        als = by_version.get(name, [])
+        instr = spec.get("instructions") or {}
+        if name not in experimental:
+            q(session, """INSERT INTO {{fw}}.AGENT_VERSIONS (AGENT_ID, VERSION_NAME, ALIAS, ALIASES, IS_DEFAULT, CREATED_ON, COMMENT, SPEC,
+                          ORCHESTRATION_INSTRUCTIONS, RESPONSE_INSTRUCTIONS, ORIGIN)
+                          SELECT ?, ?, ?, PARSE_JSON(?), ?, TRY_TO_TIMESTAMP_LTZ(?), ?, PARSE_JSON(?), ?, ?, 'INTROSPECTED'""",
+              [agent_id, name, v.get("alias") or (als[0] if als else None), json.dumps(als), str(v.get("is_default")).lower() == "true",
+               str(v.get("created_on")), v.get("comment"), json.dumps(spec), instr.get("orchestration"), instr.get("response")])
+        res = spec.get("tool_resources") or {}
+        for t in spec.get("tools") or []:
+            ts = t.get("tool_spec") or {}
+            tn = ts.get("name")
+            r = res.get(tn) or {}
+            rfqn = r.get("semantic_view") or r.get("search_service") or r.get("name") or r.get("context_name")
+            if r.get("semantic_view"):
+                sv_fqns.add(r["semantic_view"].upper())
+            q(session, """INSERT INTO {{fw}}.TOOLS (AGENT_ID, VERSION_NAME, TOOL_NAME, TOOL_TYPE, DESCRIPTION, RESOURCE, RESOURCE_FQN)
+                          SELECT ?, ?, ?, ?, ?, PARSE_JSON(?), ?""",
+              [agent_id, name, tn, ts.get("type"), ts.get("description"), json.dumps(r), rfqn])
+    out["versions"] = len(versions)
+    # DESCRIBE AGENT does not always list aliases; fall back to the alias of the default version from SHOW VERSIONS
+    if prod_alias in (None, "DEFAULT", "LAST", "FIRST"):
+        dv = next((v for v in versions if str(v.get("is_default")).lower() == "true"), None) \
+            or next((v for v in versions if v["name"] == default_version), None)
+        real = (dv or {}).get("alias") or (by_version.get((dv or {}).get("name")) or [None])[0]
+        if real:
+            prod_alias = real
+            q(session, "UPDATE {{fw}}.AGENTS SET PROD_ALIAS = ?, DEFAULT_VERSION = ? WHERE AGENT_ID = ?", [prod_alias, dv["name"], agent_id])
+    out["prod_alias"] = prod_alias
+
+    # ---------------------------------------------------------------- 2. semantic views
+    q(session, "DELETE FROM {{fw}}.SV_MEMBERS WHERE AGENT_ID = ?", [agent_id])
+    q(session, "DELETE FROM {{fw}}.VQRS WHERE AGENT_ID = ?", [agent_id])
+    sv_outline = []
+    for sv in sorted(sv_fqns):
+        try:
+            rows = [r.as_dict() for r in q(session, f"DESCRIBE SEMANTIC VIEW {'.'.join(ident(p) for p in sv.split('.'))}")]
+        except Exception as e:
+            out.setdefault("sv_errors", []).append(f"{sv}: {e}")
+            continue
+        # Bulk insert straight from the DESCRIBE result.
+        q(session, """INSERT INTO {{fw}}.SV_MEMBERS (AGENT_ID, SV_FQN, OBJECT_KIND, TABLE_NAME, MEMBER_NAME, PROPERTY, VALUE)
+            SELECT ?, ?, "object_kind", IFF("object_kind" IS NULL OR "object_kind" = 'TABLE', "object_name", "parent_entity"),
+                   "object_name", "property", "property_value"
+            FROM TABLE(RESULT_SCAN(LAST_QUERY_ID())) WHERE COALESCE("object_kind", '') <> 'AI_VERIFIED_QUERY'""", [agent_id, sv])
+        vqr = {}
+        for r in rows:
+            if r.get("object_kind") == "AI_VERIFIED_QUERY":
+                vqr.setdefault(r.get("object_name"), {})[r.get("property")] = r.get("property_value")
+        for name, p in vqr.items():
+            q(session, "INSERT INTO {{fw}}.VQRS (AGENT_ID, SV_FQN, NAME, QUESTION, SQL, DETAIL) SELECT ?,?,?,?,?,PARSE_JSON(?)",
+              [agent_id, sv, name, p.get("QUESTION"), p.get("SQL"), json.dumps(p)])
+        members = {}
+        for r in rows:
+            if r.get("object_kind") in ("METRIC", "DIMENSION", "FACT") and r.get("property") in ("COMMENT", "SYNONYMS", "EXPRESSION"):
+                members.setdefault((r["object_kind"], r["parent_entity"], r["object_name"]), {})[r["property"]] = r["property_value"]
+        for (k, tbl, m), p in sorted(members.items()):
+            sv_outline.append(f"{sv} {k} {tbl}.{m}: {p.get('COMMENT') or ''} {('expr=' + p['EXPRESSION'][:160]) if k == 'METRIC' and p.get('EXPRESSION') else ''} {('synonyms=' + p['SYNONYMS']) if p.get('SYNONYMS') else ''}".strip())
+        for name, p in vqr.items():
+            sv_outline.append(f"{sv} VERIFIED_QUERY {name}: {p.get('QUESTION')}")
+    out["semantic_views"] = sorted(sv_fqns)
+
+    # ---------------------------------------------------------------- 3. draft CONTEXT
+    model = settings.get("draft_model", "claude-sonnet-4-6")
+    default_spec = next((json.loads(v.get("agent_spec") or "{}") for v in versions if v["name"] == default_version), {})
+    tools_txt = "\n".join(f"- {t.get('tool_spec', {}).get('name')} ({t.get('tool_spec', {}).get('type')}): {t.get('tool_spec', {}).get('description') or ''}"
+                          for t in default_spec.get("tools") or [])
+    instr = default_spec.get("instructions") or {}
+    agent_doc = (f"AGENT {agent_id}\nCOMMENT: {d.get('comment') or ''}\n\nORCHESTRATION INSTRUCTIONS:\n{instr.get('orchestration') or ''}\n\n"
+                 f"RESPONSE INSTRUCTIONS:\n{instr.get('response') or ''}\n\nTOOLS:\n{tools_txt}\n\nSEMANTIC MODEL:\n" + "\n".join(sv_outline[:300]))
+
+    have_ctx = q(session, "SELECT COUNT(*) N FROM {{fw}}.PERSONAS WHERE AGENT_ID = ?", [agent_id])[0]["N"]
+    if FORCE_DRAFT or not have_ctx:
+        arr = lambda props, req: {"type": "array", "items": {"type": "object", "properties": props, "required": req}}
+        s = {"type": "string"}
+        schema = {"type": "object", "properties": {
+            "personas": arr({"name": s, "description": s, "goals": {"type": "array", "items": s}, "vocabulary": {"type": "array", "items": s}, "example_questions": {"type": "array", "items": s}, "weight": {"type": "number"}},
+                            ["name", "description", "goals", "vocabulary", "weight"]),
+            "taxonomy": arr({"name": s, "parent": s, "description": s, "examples": {"type": "array", "items": s}}, ["name", "parent", "description", "examples"]),
+            "business_rules": arr({"name": s, "rule_text": s, "applies_to": {"type": "array", "items": s}, "source": s}, ["name", "rule_text", "applies_to", "source"]),
+            "out_of_scope": arr({"name": s, "description": s, "expected_behavior": s, "examples": {"type": "array", "items": s}}, ["name", "description", "expected_behavior", "examples"]),
+        }, "required": ["personas", "taxonomy", "business_rules", "out_of_scope"]}
+        prompt = ("You are designing an evaluation and monitoring program for a Snowflake Cortex Agent. From its configuration below, draft:\n"
+                  "- personas: 3-5 realistic user personas who would ask this agent questions (weight = share of traffic, sums to 1; vocabulary = phrases they actually use, including jargon and sloppy synonyms)\n"
+                  "- taxonomy: 6-12 question topics (parent = '' for top level or the name of a parent topic) with 2-3 example questions each\n"
+                  "- business_rules: every rule, definition, exclusion, date convention or policy stated or implied by the instructions and semantic model (source = where it comes from)\n"
+                  "- out_of_scope: 3-6 kinds of requests the agent must decline or redirect, with the expected behavior\n"
+                  "Ground everything in the configuration; do not invent metrics that are not modeled, but DO list commonly-asked adjacent intents as out_of_scope or as rules when the config implies them.\n\n" + agent_doc)
+        ctx = complete_json(session, model, prompt, schema, out.setdefault("errors", []))
+        for tbl in ("PERSONAS", "TAXONOMY", "BUSINESS_RULES", "OUT_OF_SCOPE"):
+            q(session, f"DELETE FROM {{fw}}.{tbl} WHERE AGENT_ID = ? AND STATUS = 'drafted'", [agent_id])
+        def ins(tbl, keycol, key, cols, vals):
+            ph = ",".join("PARSE_JSON(?)" if c in ("GOALS", "VOCABULARY", "EXAMPLE_QUESTIONS", "EXAMPLES", "APPLIES_TO") else "?" for c in cols)
+            q(session, f"""INSERT INTO {{fw}}.{tbl} (AGENT_ID, {keycol}, {','.join(cols)})
+                           SELECT ?, ?, {ph} WHERE NOT EXISTS (SELECT 1 FROM {{fw}}.{tbl} WHERE AGENT_ID = ? AND {keycol} = ?)""",
+              [agent_id, key] + vals + [agent_id, key])
+        J = json.dumps
+        for p in ctx.get("personas", []):
+            ins("PERSONAS", "PERSONA_ID", "persona." + slug(p["name"]), ["NAME", "DESCRIPTION", "GOALS", "VOCABULARY", "EXAMPLE_QUESTIONS", "WEIGHT"],
+                [p["name"], p["description"], J(p.get("goals", [])), J(p.get("vocabulary", [])), J(p.get("example_questions", [])[:5]),
+                 float(p.get("weight") or 0)])
+        for t in ctx.get("taxonomy", []):
+            ins("TAXONOMY", "TOPIC_ID", "topic." + slug(t["name"]), ["PARENT_ID", "NAME", "DESCRIPTION", "EXAMPLES"],
+                [("topic." + slug(t["parent"])) if t.get("parent") else None, t["name"], t["description"], J(t.get("examples", []))])
+        for r in ctx.get("business_rules", []):
+            ins("BUSINESS_RULES", "RULE_ID", "rule." + slug(r["name"]), ["NAME", "RULE_TEXT", "APPLIES_TO", "SOURCE"],
+                [r["name"], r["rule_text"], J(r.get("applies_to", [])), r.get("source")])
+        for o in ctx.get("out_of_scope", []):
+            ins("OUT_OF_SCOPE", "OOS_ID", "oos." + slug(o["name"]), ["NAME", "DESCRIPTION", "EXPECTED_BEHAVIOR", "EXAMPLES"],
+                [o["name"], o["description"], o["expected_behavior"], J(o.get("examples", []))])
+        out["context_drafted"] = {k: len(v) for k, v in ctx.items() if isinstance(v, list)}
+
+    # ---------------------------------------------------------------- 4. ontology seed
+    have_onto = q(session, "SELECT COUNT(*) N FROM {{fw}}.CONCEPTS WHERE AGENT_ID = ? AND LAYER = 'business'", [agent_id])[0]["N"]
+    def upsert_concept(cid, layer, name, desc, syn, ex, binding, modeled):
+        q(session, """MERGE INTO {{fw}}.CONCEPTS t USING (SELECT ? AGENT_ID, ? CONCEPT_ID) s
+            ON t.AGENT_ID = s.AGENT_ID AND t.CONCEPT_ID = s.CONCEPT_ID
+            WHEN MATCHED AND t.STATUS = 'drafted' THEN UPDATE SET LAYER = ?, NAME = ?, DESCRIPTION = ?, SYNONYMS = PARSE_JSON(?),
+                 EXAMPLES = PARSE_JSON(?), BINDING = PARSE_JSON(?), IS_MODELED = ?, UPDATED_AT = CURRENT_TIMESTAMP()
+            WHEN NOT MATCHED THEN INSERT (AGENT_ID, CONCEPT_ID, LAYER, NAME, DESCRIPTION, SYNONYMS, EXAMPLES, BINDING, IS_MODELED)
+                 VALUES (s.AGENT_ID, s.CONCEPT_ID, ?, ?, ?, PARSE_JSON(?), PARSE_JSON(?), PARSE_JSON(?), ?)""",
+          [agent_id, cid] + [layer, name, desc, json.dumps(syn or []), json.dumps(ex or []), json.dumps(binding or {}), bool(modeled)] * 2)
+    def link(a, b, rel, note=None):
+        q(session, """MERGE INTO {{fw}}.CONCEPT_LINKS t USING (SELECT ? A, ? S, ? D, ? R) s
+            ON t.AGENT_ID = s.A AND t.SRC_CONCEPT = s.S AND t.DST_CONCEPT = s.D AND t.REL = s.R
+            WHEN NOT MATCHED THEN INSERT (AGENT_ID, SRC_CONCEPT, DST_CONCEPT, REL, NOTE) VALUES (s.A, s.S, s.D, s.R, ?)""",
+          [agent_id, a, b, rel, note])
+
+    for cid, name, desc in INTENT_TYPES:
+        upsert_concept(cid, "intent_type", name, desc, [], [], {}, True)
+    caps = []
+    for t in default_spec.get("tools") or []:
+        ts = t.get("tool_spec") or {}
+        cid = "cap." + slug(ts.get("name"))
+        caps.append(cid)
+        upsert_concept(cid, "capability", ts.get("name"), f"{ts.get('type')}: {ts.get('description') or ''}", [], [],
+                       {"tool": ts.get("name"), "tool_type": ts.get("type")}, True)
+    for cid, name, desc in [("cap.refuse_out_of_scope", "Decline / redirect", "Politely decline or redirect an out-of-scope or policy-restricted request."),
+                            ("cap.clarify", "Clarify", "Ask a clarifying question when the request is ambiguous."),
+                            ("cap.unmodeled", "No governed path", "The agent has no tool or governed data that answers this intent.")]:
+        caps.append(cid)
+        upsert_concept(cid, "capability", name, desc, [], [], {"virtual": True}, cid != "cap.unmodeled")
+
+    if FORCE_DRAFT or not have_onto:
+        s = {"type": "string"}
+        schema = {"type": "object", "properties": {"concepts": {"type": "array", "items": {"type": "object", "properties": {
+            "name": s, "description": s, "synonyms": {"type": "array", "items": s}, "examples": {"type": "array", "items": s},
+            "is_modeled": {"type": "boolean"}, "sv_member": s, "parent": s,
+            "answered_by": {"type": "array", "items": s}, "confusable_with": {"type": "array", "items": s}},
+            "required": ["name", "description", "synonyms", "examples", "is_modeled", "sv_member", "parent", "answered_by", "confusable_with"]}}},
+            "required": ["concepts"]}
+        rules = [r.as_dict() for r in q(session, "SELECT NAME, RULE_TEXT FROM {{fw}}.BUSINESS_RULES WHERE AGENT_ID = ?", [agent_id])]
+        oos = [r.as_dict() for r in q(session, "SELECT NAME, DESCRIPTION FROM {{fw}}.OUT_OF_SCOPE WHERE AGENT_ID = ?", [agent_id])]
+        prompt = ("Build the BUSINESS layer of an intent ontology for this agent: the business metrics, entities and policies users ask about. "
+                  "Include every modeled metric and key dimension (is_modeled=true, sv_member = 'TABLE.MEMBER' from the semantic model), "
+                  "plus adjacent intents users will plausibly ask that are NOT modeled (is_modeled=false, sv_member=''), and policy concepts. "
+                  "parent = name of a broader concept in your list or ''. answered_by = capability ids from: " + ", ".join(caps) + ". "
+                  "confusable_with = names of other concepts in your list that users or the agent might mix up. 10-25 concepts, synonyms = real user phrasing.\n\n"
+                  + agent_doc + "\n\nBUSINESS RULES:\n" + json.dumps(rules) + "\n\nOUT OF SCOPE:\n" + json.dumps(oos))
+        onto = complete_json(session, model, prompt, schema, out.setdefault("errors", [])).get("concepts", [])
+        names = {c["name"]: "biz." + slug(c["name"]) for c in onto}
+        for c in onto:
+            binding = {"sv": next(iter(sv_fqns)) if sv_fqns and c.get("sv_member") else None, "member": c.get("sv_member") or None}
+            upsert_concept(names[c["name"]], "business", c["name"], c["description"], c.get("synonyms"), c.get("examples"), binding, c.get("is_modeled"))
+        for c in onto:
+            src = names[c["name"]]
+            if c.get("parent") in names and names[c["parent"]] != src:
+                link(names[c["parent"]], src, "PARENT_OF")
+            for cap in c.get("answered_by") or []:
+                if cap in caps:
+                    link(src, cap, "ANSWERED_BY")
+            if not c.get("is_modeled"):
+                link(src, "cap.unmodeled", "ANSWERED_BY")
+            for o in c.get("confusable_with") or []:
+                if o in names and names[o] != src:
+                    link(src, names[o], "CONFUSABLE_WITH")
+        out["business_concepts"] = len(onto)
+
+    # ---------------------------------------------------------------- 5. embeddings (new or changed concepts)
+    emb_model = settings.get("embed_model", "snowflake-arctic-embed-l-v2.0")
+    q(session, f"""MERGE INTO {{fw}}.CONCEPT_EMB t USING (
+            SELECT AGENT_ID, CONCEPT_ID, LAYER,
+                   NAME || ': ' || COALESCE(DESCRIPTION, '') || ' Synonyms: ' || COALESCE(ARRAY_TO_STRING(SYNONYMS, ', '), '')
+                   || ' Examples: ' || COALESCE(ARRAY_TO_STRING(EXAMPLES, ' | '), '') AS EMB_TEXT
+            FROM {{fw}}.CONCEPTS WHERE AGENT_ID = ? AND STATUS <> 'retired') s
+        ON t.AGENT_ID = s.AGENT_ID AND t.CONCEPT_ID = s.CONCEPT_ID
+        WHEN MATCHED AND t.EMB_TEXT <> s.EMB_TEXT THEN UPDATE SET LAYER = s.LAYER, EMB_TEXT = s.EMB_TEXT,
+             EMB = AI_EMBED('{emb_model}', s.EMB_TEXT), EMBEDDED_AT = CURRENT_TIMESTAMP()
+        WHEN NOT MATCHED THEN INSERT (AGENT_ID, CONCEPT_ID, LAYER, EMB_TEXT, EMB)
+             VALUES (s.AGENT_ID, s.CONCEPT_ID, s.LAYER, s.EMB_TEXT, AI_EMBED('{emb_model}', s.EMB_TEXT))""", [agent_id])
+    out["concepts"] = q(session, "SELECT LAYER, COUNT(*) N FROM {{fw}}.CONCEPTS WHERE AGENT_ID = ? GROUP BY 1", [agent_id])
+    out["concepts"] = {r["LAYER"]: r["N"] for r in out["concepts"]}
+    q(session, "UPDATE {{fw}}.AGENTS SET STATUS = 'BOOTSTRAPPED' WHERE AGENT_ID = ?", [agent_id])
+    return out
+$$;

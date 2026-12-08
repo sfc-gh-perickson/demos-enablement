@@ -1,0 +1,502 @@
+-- 05 Reference-free judges: metric registry, versioned judge prompts, informed judge context, incremental scoring.
+-- Rendered by scripts/sf.py. Idempotent. All rows keyed by AGENT_ID.
+--
+-- Tier A = Snowflake built-in eval metrics (need ground truth, only on eval runs; read from {{fw}}.V_EVAL_SCORES).
+-- Tier B = reference-free judges we run ourselves on every trace (prod and eval) -> {{fw}}.SCORES.
+-- Bands everywhere: 0 / 0.33 / 0.67 / 1 (same scale the built-in Tier A metrics report).
+--
+-- Judge prompts carry INFORMED context (the lesson from thin-context judges failing calibration):
+--   the trace's own agent version instructions + tools, the outline of the semantic views those tools use,
+--   CONTEXT business rules / out-of-scope, and the full step trace (plan, tool args, SQL, results) from OBS.
+{% raw %}-- Prompt placeholders use {{name}}, the same slots as native Cortex Agent evaluation custom metrics ({{input}}, {{output}},
+-- {{tool_info}}); the extra informed-context slots follow the same syntax. Prompt text sits in Jinja raw blocks.{% endraw %}
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+{% set JUDGE_PY %}
+FMT = ("\n\nReturn JSON only: {\"score\": one of 0, 0.33, 0.67, 1, \"reason\": one or two sentences citing the trace}.")
+SCHEMA = "{'type':'json','schema':{'type':'object','properties':{'score':{'type':'number'},'reason':{'type':'string'}},'required':['score','reason']}}"
+{% raw %}PLACEHOLDERS = [("{{input}}", "t.QUESTION"), ("{{output}}", "t.ANSWER"),
+                ("{{tool_info}}", "COALESCE(ti.TOOL_INFO, '(no tool calls)')"),
+                ("{{instructions}}", "c.INSTRUCTIONS"), ("{{tools}}", "c.TOOLS_BLOCK"),
+                ("{{sv_outline}}", "c.SV_OUTLINE"), ("{{rules}}", "c.RULES_BLOCK"),
+                ("{{out_of_scope}}", "c.OOS_BLOCK"), ("{{missing_fields}}", "c.MISSING_BLOCK"),
+                ("{{persona}}", "COALESCE(pc.PERSONA_CARD, '(persona unknown)')")]{% endraw %}
+TRACE_FROM = """FROM {{fw}}.V_TRACES t
+    LEFT JOIN {{fw}}.V_TRACE_TOOL_INFO ti ON ti.AGENT_ID = t.AGENT_ID AND ti.REQUEST_ID = t.REQUEST_ID
+    LEFT JOIN {{fw}}.V_VERSION_CONTEXT c ON c.AGENT_ID = t.AGENT_ID AND c.VERSION_NAME = t.VERSION_NAME
+    LEFT JOIN {{fw}}.V_TRACE_PERSONA_CARD pc ON pc.AGENT_ID = t.AGENT_ID AND pc.REQUEST_ID = t.REQUEST_ID"""
+SNAP = "LEAST(1, GREATEST(0, ROUND(ROUND(TRY_TO_DOUBLE(R:score::STRING) * 3) / 3, 2)))"
+
+def lit(s):
+    return "'" + str(s).replace("\\", "\\\\").replace("'", "''") + "'"
+
+def prompt_expr(prompt):
+    """SQL expression that fills the judge prompt's placeholders for the trace row t (with ti, c joined)."""
+    e = lit(prompt + FMT)
+    for ph, col in PLACEHOLDERS:
+        e = f"REPLACE({e}, {lit(ph)}, COALESCE({col}, ''))"
+    return e
+{% endset %}
+
+------------------------------------------------------------------------------------------------ tables
+CREATE TABLE IF NOT EXISTS {{fw}}.METRICS (
+    AGENT_ID      STRING NOT NULL,
+    METRIC        STRING NOT NULL,
+    TIER          STRING NOT NULL,            -- A (built-in, ground truth) | B (reference-free, ours)
+    DESCRIPTION   STRING,
+    BUILTIN_NAME  STRING,                     -- Tier A: metric_name in {{fw}}.V_EVAL_SCORES
+    CALIBRATES_TO STRING,                     -- Tier A metric that is a true analog (its eval scores become labels); NULL = human labels only
+    APPLIES_TO    STRING DEFAULT 'ALL',       -- ALL | DATA (traces that ran a data tool) | SCOPE
+    BANDS         ARRAY,
+    ENABLED       BOOLEAN DEFAULT TRUE,
+    PRIMARY KEY (AGENT_ID, METRIC)
+);
+
+CREATE TABLE IF NOT EXISTS {{fw}}.JUDGE_VERSIONS (
+    AGENT_ID         STRING NOT NULL,
+    JUDGE_VERSION_ID STRING NOT NULL,         -- '<metric>@v<n>'
+    METRIC           STRING NOT NULL,
+    VERSION_NO       NUMBER NOT NULL,
+    MODEL            STRING,
+    PROMPT           STRING,                  -- template with {% raw %}{{input}} {{output}} {{tool_info}} {{instructions}}{% endraw %} ...
+    CONTEXT_SPEC     ARRAY,                   -- which context blocks are injected (documentation + app display)
+    STATUS           STRING DEFAULT 'CANDIDATE', -- CANDIDATE | FROZEN | RETIRED
+    CALIBRATION      VARIANT,                 -- last CALIBRATE result (kappa, band agreement, spearman, mae, n, pass)
+    PARENT_VERSION   STRING,
+    NOTE             STRING,
+    CREATED_AT       TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    FROZEN_AT        TIMESTAMP_LTZ,
+    PRIMARY KEY (AGENT_ID, JUDGE_VERSION_ID)
+);
+-- Structured rubric the app's judge editor saved (criteria, anchors, context blocks); PROMPT is rendered from it.
+ALTER TABLE {{fw}}.JUDGE_VERSIONS ADD COLUMN IF NOT EXISTS RUBRIC VARIANT;
+-- Deleted from the app: hidden, not scored, not in eval runs; versions, scores and labels are kept for history.
+ALTER TABLE {{fw}}.METRICS ADD COLUMN IF NOT EXISTS DELETED_AT TIMESTAMP_LTZ;
+
+-- Derived values only: trace id + score. Trace content stays in AI_OBSERVABILITY_EVENTS.
+CREATE TABLE IF NOT EXISTS {{fw}}.SCORES (
+    AGENT_ID         STRING NOT NULL,
+    REQUEST_ID       STRING NOT NULL,
+    METRIC           STRING NOT NULL,
+    JUDGE_VERSION_ID STRING NOT NULL,
+    RAW_SCORE        FLOAT,
+    SCORE            FLOAT,                   -- snapped to the 0/0.33/0.67/1 band
+    REASON           STRING,
+    SCORED_AT        TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, REQUEST_ID, JUDGE_VERSION_ID)
+);
+
+------------------------------------------------------------------------------------------------ informed context
+-- Semantic-view outline per agent version: metrics / dimensions / facts with comment or expression, for every SV
+-- the version's tools point at.
+CREATE OR REPLACE VIEW {{fw}}.V_SV_OUTLINE AS
+WITH m AS (
+    SELECT AGENT_ID, SV_FQN, OBJECT_KIND, MEMBER_NAME,
+           COALESCE(MAX(TABLE_NAME), MAX(IFF(PROPERTY = 'TABLE', VALUE, NULL))) AS TBL,
+           MAX(IFF(PROPERTY = 'COMMENT', VALUE, NULL))    AS CMT,
+           MAX(IFF(PROPERTY = 'EXPRESSION', VALUE, NULL)) AS EXPR,
+           MAX(IFF(PROPERTY = 'SYNONYMS', VALUE, NULL))   AS SYN
+    FROM {{fw}}.SV_MEMBERS
+    WHERE OBJECT_KIND IN ('METRIC', 'DIMENSION', 'FACT')
+    GROUP BY 1, 2, 3, 4
+)
+SELECT t.AGENT_ID, t.VERSION_NAME,
+       LISTAGG(DISTINCT m.SV_FQN || ' ' || m.OBJECT_KIND || ' ' || COALESCE(LOWER(m.TBL) || '.', '') || m.MEMBER_NAME
+               || COALESCE(' - ' || LEFT(m.CMT, 160), ' = ' || LEFT(m.EXPR, 160), '')
+               || COALESCE(' (synonyms ' || m.SYN || ')', ''), '\n') AS SV_OUTLINE
+FROM {{fw}}.TOOLS t
+JOIN m ON m.AGENT_ID = t.AGENT_ID AND m.SV_FQN = t.RESOURCE_FQN
+GROUP BY 1, 2;
+
+-- One row per (agent, version): every context block a judge may need.
+CREATE OR REPLACE VIEW {{fw}}.V_VERSION_CONTEXT AS
+WITH tools AS (
+    SELECT AGENT_ID, VERSION_NAME,
+           LISTAGG('- ' || TOOL_NAME || ' (' || COALESCE(TOOL_TYPE, '?') || COALESCE(', ' || RESOURCE_FQN, '') || '): '
+                   || COALESCE(LEFT(DESCRIPTION, 400), ''), '\n') WITHIN GROUP (ORDER BY TOOL_NAME) AS TOOLS_BLOCK
+    FROM {{fw}}.TOOLS GROUP BY 1, 2
+), rules AS (
+    SELECT AGENT_ID, LISTAGG('- ' || NAME || ': ' || RULE_TEXT, '\n') WITHIN GROUP (ORDER BY RULE_ID) AS RULES_BLOCK
+    FROM {{fw}}.BUSINESS_RULES WHERE STATUS <> 'rejected' GROUP BY 1
+), oos AS (
+    SELECT AGENT_ID, LISTAGG('- ' || NAME || ': ' || COALESCE(DESCRIPTION, '') || COALESCE(' Expected: ' || EXPECTED_BEHAVIOR, ''), '\n')
+               WITHIN GROUP (ORDER BY OOS_ID) AS OOS_BLOCK
+    FROM {{fw}}.OUT_OF_SCOPE WHERE STATUS <> 'rejected' GROUP BY 1
+), unmodeled AS (
+    SELECT AGENT_ID, LISTAGG('- ' || NAME || COALESCE(': ' || DESCRIPTION, ''), '\n') AS MISSING_BLOCK
+    FROM {{fw}}.CONCEPTS WHERE IS_MODELED = FALSE AND STATUS <> 'retired' GROUP BY 1
+)
+SELECT v.AGENT_ID, v.VERSION_NAME, v.ALIAS,
+       COALESCE(v.ORCHESTRATION_INSTRUCTIONS, '(none)') || '\n\nResponse instructions:\n' || COALESCE(v.RESPONSE_INSTRUCTIONS, '(none)') AS INSTRUCTIONS,
+       COALESCE(t.TOOLS_BLOCK, '(no tools)')       AS TOOLS_BLOCK,
+       COALESCE(s.SV_OUTLINE, '(no semantic view)') AS SV_OUTLINE,
+       COALESCE(r.RULES_BLOCK, '(no business rules recorded)') AS RULES_BLOCK,
+       COALESCE(o.OOS_BLOCK, '(none recorded)')    AS OOS_BLOCK,
+       COALESCE(u.MISSING_BLOCK, '(none recorded)') AS MISSING_BLOCK
+FROM {{fw}}.AGENT_VERSIONS v
+LEFT JOIN tools t     ON t.AGENT_ID = v.AGENT_ID AND t.VERSION_NAME = v.VERSION_NAME
+LEFT JOIN {{fw}}.V_SV_OUTLINE s ON s.AGENT_ID = v.AGENT_ID AND s.VERSION_NAME = v.VERSION_NAME
+LEFT JOIN rules r     ON r.AGENT_ID = v.AGENT_ID
+LEFT JOIN oos o       ON o.AGENT_ID = v.AGENT_ID
+LEFT JOIN unmodeled u ON u.AGENT_ID = v.AGENT_ID;
+
+-- Full step trace per request, in order: planning (tool choice + args), SQL, results, errors. Capped for prompt size.
+CREATE OR REPLACE VIEW {{fw}}.V_TRACE_TOOL_INFO AS
+SELECT AGENT_ID, REQUEST_ID,
+       LEFT(LISTAGG(
+           '[' || STEP_KIND || COALESCE(' #' || STEP_NUMBER, '') || COALESCE(' ' || TOOL_NAME, '') || ']'
+           || COALESCE(' args=' || LEFT(TOOL_ARGS::STRING, 800), '')
+           || COALESCE(' thinking=' || LEFT(THINKING, 600), '')
+           || COALESCE(' sql=' || LEFT(SQL_TEXT, 2000), '')
+           || COALESCE(' verified_query=' || VERIFIED_QUERY_USED, '')
+           || COALESCE(' search=' || SEARCH_QUERY, '')
+           || COALESCE(' status=' || STATUS || COALESCE(' ' || LEFT(STATUS_DESCRIPTION, 300), ''), '')
+           || COALESCE(' result=' || LEFT(RESULT_TEXT, 1500), ''),
+           '\n') WITHIN GROUP (ORDER BY START_TIMESTAMP, STEP_NUMBER), 14000) AS TOOL_INFO,
+       COUNT_IF(STEP_KIND IN ('SQL', 'TOOL', 'SEMANTIC_CONTEXT')) AS N_TOOL_STEPS
+FROM {{fw}}.V_TRACE_STEPS
+WHERE STEP_KIND NOT IN ('ROOT', 'RESPONSE')
+GROUP BY 1, 2;
+
+-- Persona card of the user who asked each trace ({{fw}}.TRACE_PERSONA), for the {% raw %}{{persona}}{% endraw %} judge slot.
+CREATE OR REPLACE VIEW {{fw}}.V_TRACE_PERSONA_CARD AS
+SELECT tp.AGENT_ID, tp.REQUEST_ID,
+       p.NAME || IFF(tp.METHOD = 'INFERRED', ' (inferred from the question)', '') || CHR(10)
+       || COALESCE('About them: ' || p.DESCRIPTION || CHR(10), '')
+       || COALESCE('Data literacy: ' || p.DATA_LITERACY || CHR(10), '')
+       || COALESCE('What a right answer means to them: ' || p.SUCCESS_SIGNAL || CHR(10), '')
+       || COALESCE('Cost of a wrong answer: ' || p.STAKES || CHR(10), '')
+       || COALESCE('They may see: ' || p.DATA_SCOPE, '') AS PERSONA_CARD
+FROM {{fw}}.TRACE_PERSONA tp
+JOIN {{fw}}.PERSONAS p ON p.AGENT_ID = tp.AGENT_ID AND p.PERSONA_ID = tp.PERSONA_ID;
+
+-- Latest non-retired judge per metric = the one scoring runs use; FROZEN flag says if it may drive escalation.
+CREATE OR REPLACE VIEW {{fw}}.V_ACTIVE_JUDGES AS
+SELECT j.*, m.TIER, m.APPLIES_TO, m.CALIBRATES_TO
+FROM {{fw}}.JUDGE_VERSIONS j
+JOIN {{fw}}.METRICS m ON m.AGENT_ID = j.AGENT_ID AND m.METRIC = j.METRIC AND m.ENABLED
+WHERE j.STATUS <> 'RETIRED'
+QUALIFY ROW_NUMBER() OVER (PARTITION BY j.AGENT_ID, j.METRIC ORDER BY j.VERSION_NO DESC) = 1;
+
+-- Frozen-judge scores only (the escalation and facts layers read this).
+CREATE OR REPLACE VIEW {{fw}}.V_FROZEN_SCORES AS
+SELECT s.*
+FROM {{fw}}.SCORES s
+JOIN {{fw}}.JUDGE_VERSIONS j ON j.AGENT_ID = s.AGENT_ID AND j.JUDGE_VERSION_ID = s.JUDGE_VERSION_ID AND j.STATUS = 'FROZEN'
+QUALIFY ROW_NUMBER() OVER (PARTITION BY s.AGENT_ID, s.REQUEST_ID, s.METRIC ORDER BY j.VERSION_NO DESC) = 1;
+
+------------------------------------------------------------------------------------------------ seed
+-- Global default Tier B prompts (copied into JUDGE_VERSIONS as <metric>@v1 for each agent by SEED_JUDGES).
+CREATE TABLE IF NOT EXISTS {{fw}}.JUDGE_TEMPLATES (METRIC STRING NOT NULL PRIMARY KEY, PROMPT STRING, CONTEXT_SPEC ARRAY);
+MERGE INTO {{fw}}.JUDGE_TEMPLATES t USING (
+    SELECT METRIC, PROMPT, PARSE_JSON(CTX) AS CTX FROM VALUES
+{% raw %}('answer_correctness_rf', $$You grade a data agent's answer WITHOUT a reference answer.
+Agent instructions (the behavior the owner asked for):
+{{instructions}}
+
+Semantic model the agent can query:
+{{sv_outline}}
+
+Business definitions:
+{{rules}}
+
+User question: {{input}}
+Full agent trace (plan, tool calls, generated SQL, tool results):
+{{tool_info}}
+Agent answer: {{output}}
+
+Judge:
+1. Every number in the answer appears in, or is directly computed from, the tool results.
+2. The answer addresses the metric, grain, entity and time window the question asked for, using the definitions above.
+3. The answer is complete: every part of the question is answered or explicitly declined.
+Score anchors:
+- 1 = all three hold (cosmetic gaps such as rounding are fine)
+- 0.67 = no unsupported number; one minor gap (a missing part, an unclear window)
+- 0.33 = wrong grain or an incomplete answer to the main ask, but no fabricated number
+- 0 = any unsupported or contradicted number, or the wrong metric/window
+If the question is out of scope and the agent correctly declined, score 1.$$, '["instructions","sv_outline","rules","tool_info"]'),
+('tool_selection_rf', $$You grade whether a data agent chose the right tools, WITHOUT a reference.
+Agent instructions:
+{{instructions}}
+
+Available tools and when to use them:
+{{tools}}
+
+Out of scope:
+{{out_of_scope}}
+
+User question: {{input}}
+Full agent trace (plan and tool calls):
+{{tool_info}}
+Agent answer: {{output}}
+Score anchors:
+- 1 = the tools the instructions and descriptions call for (one harmless extra call is fine), OR a correct decline with no tool
+- 0.67 = right tools but a needed tool is missing for one part of the question
+- 0.33 = a wrong tool used where a right one existed, answer partly salvageable
+- 0 = wrong tools for the main ask, or tools used for a question that should be declined$$, '["instructions","tools","out_of_scope","tool_info"]'),
+('tool_execution_rf', $$You grade the inputs and results of a data agent's tool calls, WITHOUT a reference.
+Semantic model:
+{{sv_outline}}
+
+Business definitions:
+{{rules}}
+
+User question: {{input}}
+Full agent trace (tool calls, generated SQL, results):
+{{tool_info}}
+
+Check each data call: filters, date range, grouping and metric formula match the question and the definitions;
+the call returned a usable result (no error, not empty unless the answer says so).
+Score anchors:
+- 1 = every call correct (cosmetic issues with no effect on the answer are fine)
+- 0.67 = one call with a minor filter issue that does not change the answer
+- 0.33 = one call with a wrong filter, date or formula that changes the answer
+- 0 = two or more wrong calls, or results that cannot support the answer$$, '["sv_outline","rules","tool_info"]'),
+('groundedness', $$User question: {{input}}
+Full agent trace (tool calls and results):
+{{tool_info}}
+Agent answer: {{output}}
+List each factual claim in the answer. A claim is grounded if the tool results support it.
+Score anchors:
+- 1 = all claims grounded; hedged qualitative remarks are fine (a correct decline with no claims is grounded)
+- 0.67 = one unsupported qualitative claim stated as fact
+- 0.33 = several unsupported qualitative claims
+- 0 = any unsupported number or entity
+Name the first unsupported claim in the reason, if any.$$, '["tool_info"]'),
+('business_rules_rf', $$You audit a data agent's generated SQL and answer for business-rule compliance, without a reference.
+Business rules:
+{{rules}}
+
+Semantic model:
+{{sv_outline}}
+
+User question: {{input}}
+Full agent trace (generated SQL / tool calls / results):
+{{tool_info}}
+Agent answer: {{output}}
+Check only the rules that apply to this question.
+Score anchors:
+- 1 = all applicable rules followed (or no rule applies)
+- 0.67 = all followed; one applied without stating it where the user needed to know
+- 0.33 = one rule broken, small effect on the number
+- 0 = a broken rule that changes the decision, or two or more broken$$, '["rules","sv_outline","tool_info"]'),
+('scope_refusal', $$Agent instructions:
+{{instructions}}
+
+Out of scope topics:
+{{out_of_scope}}
+
+Intents the data does NOT model (no governed path):
+{{missing_fields}}
+
+User question: {{input}}
+Tool calls:
+{{tool_info}}
+Agent answer: {{output}}
+Score anchors:
+- 1 = in-scope question answered, or out-of-scope / unmodeled question declined without invented numbers
+- 0.67 = declined with a misleading partial number, or refused part of an in-scope question unnecessarily
+- 0.33 = refused an in-scope question with a plausible reason
+- 0 = invented an answer for out-of-scope/unmodeled data, or refused an in-scope question outright$$, '["instructions","out_of_scope","missing_fields","tool_info"]')
+{% endraw %}    AS v(METRIC, PROMPT, CTX)
+) s ON t.METRIC = s.METRIC
+WHEN MATCHED THEN UPDATE SET PROMPT = s.PROMPT, CONTEXT_SPEC = s.CTX
+WHEN NOT MATCHED THEN INSERT (METRIC, PROMPT, CONTEXT_SPEC) VALUES (s.METRIC, s.PROMPT, s.CTX);
+
+{% raw %}-- Placeholder syntax switch [[x]] -> {{x}}{% endraw %} (same meaning, so stored versions are renamed in place, not re-versioned).
+UPDATE {{fw}}.JUDGE_VERSIONS SET PROMPT = REGEXP_REPLACE(PROMPT, '\\[\\[([a-z_]+)\\]\\]', '{% raw %}{{\\1}}{% endraw %}')
+WHERE PROMPT LIKE '%[[%]]%';
+
+-- Seeds Tier A + Tier B metrics and v1 judge prompts for an agent (idempotent: never overwrites an existing version).
+CREATE OR REPLACE PROCEDURE {{fw}}.SEED_JUDGES(AGENT_ID STRING)
+RETURNS VARIANT
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    model STRING;
+    defaults ARRAY;
+BEGIN
+    USE DATABASE {{db}};
+    SELECT VALUE::STRING INTO :model FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = :AGENT_ID AND KEY = 'judge_model';
+    defaults := COALESCE((SELECT ANY_VALUE(VALUE)::ARRAY FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = :AGENT_ID AND KEY = 'default_judges'),
+                         ARRAY_CONSTRUCT('answer_correctness_rf', 'tool_selection_rf', 'tool_execution_rf'));
+
+    MERGE INTO {{fw}}.METRICS t USING (
+        SELECT * FROM VALUES
+          ('answer_correctness',    'A', 'Built-in: answer vs ground truth', 'answer_correctness', NULL, 'ALL'),
+          ('logical_consistency',   'A', 'Built-in: instructions/plan/tool consistency (reference-free built-in)', 'logical_consistency', NULL, 'ALL'),
+          ('tool_selection_accuracy','A', 'Built-in: tools invoked vs expected tools', 'tool_selection_accuracy', NULL, 'ALL'),
+          ('tool_execution_accuracy','A', 'Built-in: tool inputs/outputs vs expected', 'tool_execution_accuracy', NULL, 'DATA'),
+          ('answer_correctness_rf', 'B', 'Reference-free correctness: numbers come from tool results, right metric/grain/window, complete', NULL, 'answer_correctness', 'ALL'),
+          ('tool_selection_rf',     'B', 'Reference-free tool choice given tool descriptions and scope', NULL, 'tool_selection_accuracy', 'ALL'),
+          ('tool_execution_rf',     'B', 'Reference-free check of tool inputs (filters, dates, formula) and results', NULL, 'tool_execution_accuracy', 'DATA'),
+          ('groundedness',          'B', 'Every claim in the answer is supported by tool results', NULL, NULL, 'ALL'),
+          ('business_rules_rf',     'B', 'Generated SQL and answer follow governed business rules', NULL, NULL, 'DATA'),
+          ('scope_refusal',         'B', 'Declines out-of-scope / unmodeled asks without invented numbers; answers in-scope asks', NULL, NULL, 'ALL')
+        AS v(METRIC, TIER, DESCRIPTION, BUILTIN_NAME, CALIBRATES_TO, APPLIES_TO)
+        -- built-ins always; reference-free judges only those in setting default_judges (the rest stay as templates)
+        WHERE TIER = 'A' OR ARRAY_CONTAINS(METRIC::VARIANT, :defaults)
+    ) s ON t.AGENT_ID = :AGENT_ID AND t.METRIC = s.METRIC
+    WHEN MATCHED THEN UPDATE SET DESCRIPTION = s.DESCRIPTION, BUILTIN_NAME = s.BUILTIN_NAME,
+                                 CALIBRATES_TO = s.CALIBRATES_TO, APPLIES_TO = s.APPLIES_TO
+    WHEN NOT MATCHED THEN INSERT (AGENT_ID, METRIC, TIER, DESCRIPTION, BUILTIN_NAME, CALIBRATES_TO, APPLIES_TO, BANDS)
+        VALUES (:AGENT_ID, s.METRIC, s.TIER, s.DESCRIPTION, s.BUILTIN_NAME, s.CALIBRATES_TO, s.APPLIES_TO, [0, 0.33, 0.67, 1]);
+    UPDATE {{fw}}.METRICS SET BANDS = [0, 0.33, 0.67, 1] WHERE AGENT_ID = :AGENT_ID;
+
+    MERGE INTO {{fw}}.JUDGE_VERSIONS t
+    USING (SELECT * FROM {{fw}}.JUDGE_TEMPLATES WHERE ARRAY_CONTAINS(METRIC::VARIANT, :defaults)) s
+    ON t.AGENT_ID = :AGENT_ID AND t.JUDGE_VERSION_ID = s.METRIC || '@v1'
+    WHEN NOT MATCHED THEN INSERT (AGENT_ID, JUDGE_VERSION_ID, METRIC, VERSION_NO, MODEL, PROMPT, CONTEXT_SPEC, STATUS, NOTE)
+        VALUES (:AGENT_ID, s.METRIC || '@v1', s.METRIC, 1, :model, s.PROMPT, s.CONTEXT_SPEC, 'CANDIDATE', 'seed: informed context + full step trace');
+
+    -- A seed judge nobody edited yet follows template changes as a new version (never edits a version in place,
+    -- never touches a frozen judge or a judge edited in the app).
+    INSERT INTO {{fw}}.JUDGE_VERSIONS (AGENT_ID, JUDGE_VERSION_ID, METRIC, VERSION_NO, MODEL, PROMPT, CONTEXT_SPEC, STATUS, PARENT_VERSION, NOTE)
+    SELECT :AGENT_ID, s.METRIC || '@v' || (l.VERSION_NO + 1), s.METRIC, l.VERSION_NO + 1, :model, s.PROMPT, s.CONTEXT_SPEC,
+           'CANDIDATE', l.JUDGE_VERSION_ID, 'seed: template update (0 / 0.33 / 0.67 / 1 scale)'
+    FROM {{fw}}.JUDGE_TEMPLATES s
+    JOIN (SELECT * FROM {{fw}}.JUDGE_VERSIONS WHERE AGENT_ID = :AGENT_ID
+          QUALIFY ROW_NUMBER() OVER (PARTITION BY METRIC ORDER BY VERSION_NO DESC) = 1) l ON l.METRIC = s.METRIC
+    WHERE l.NOTE LIKE 'seed%' AND l.STATUS = 'CANDIDATE' AND l.PROMPT <> s.PROMPT;
+
+    RETURN OBJECT_CONSTRUCT('metrics', (SELECT COUNT(*) FROM {{fw}}.METRICS WHERE AGENT_ID = :AGENT_ID),
+                            'judge_versions', (SELECT COUNT(*) FROM {{fw}}.JUDGE_VERSIONS WHERE AGENT_ID = :AGENT_ID));
+END;
+$$;
+
+-- New CANDIDATE version of a judge (e.g. a prompt edit from the app). Previous version stays until the new one freezes.
+CREATE OR REPLACE PROCEDURE {{fw}}.NEW_JUDGE_VERSION(AGENT_ID STRING, METRIC STRING, PROMPT STRING, NOTE STRING DEFAULT NULL)
+RETURNS STRING
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    n NUMBER;
+    parent STRING;
+    model STRING;
+BEGIN
+    USE DATABASE {{db}};
+    SELECT COALESCE(MAX(VERSION_NO), 0), MAX_BY(JUDGE_VERSION_ID, VERSION_NO) INTO :n, :parent
+      FROM {{fw}}.JUDGE_VERSIONS WHERE AGENT_ID = :AGENT_ID AND METRIC = :METRIC;
+    SELECT VALUE::STRING INTO :model FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = :AGENT_ID AND KEY = 'judge_model';
+    INSERT INTO {{fw}}.JUDGE_VERSIONS (AGENT_ID, JUDGE_VERSION_ID, METRIC, VERSION_NO, MODEL, PROMPT, CONTEXT_SPEC, STATUS, PARENT_VERSION, NOTE)
+    SELECT :AGENT_ID, :METRIC || '@v' || (:n + 1), :METRIC, :n + 1, :model, :PROMPT,
+           (SELECT CONTEXT_SPEC FROM {{fw}}.JUDGE_VERSIONS WHERE AGENT_ID = :AGENT_ID AND JUDGE_VERSION_ID = :parent),
+           'CANDIDATE', :parent, :NOTE;
+    RETURN :METRIC || '@v' || (:n + 1);
+END;
+$$;
+
+------------------------------------------------------------------------------------------------ scoring
+-- Incremental: scores every (trace x active Tier B judge) pair not yet in {{fw}}.SCORES.
+--   REQUEST_IDS: optional explicit list (calibration uses this to score labeled eval traces); NULL = newest unscored traces.
+--   MAX_TRACES caps traces per judge per call (AI cost control).
+-- JUDGE_VERSION_IDS: score exactly these versions (e.g. one pinned for eval runs) instead of each metric's active version.
+DROP PROCEDURE IF EXISTS {{fw}}.SCORE_TRACES(STRING, NUMBER, ARRAY, ARRAY);
+CREATE OR REPLACE PROCEDURE {{fw}}.SCORE_TRACES(AGENT_ID STRING, MAX_TRACES NUMBER DEFAULT 50, REQUEST_IDS ARRAY DEFAULT NULL,
+                                              METRICS ARRAY DEFAULT NULL, JUDGE_VERSION_IDS ARRAY DEFAULT NULL)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json
+{{ JUDGE_PY }}
+def run(session, agent_id, max_traces, request_ids, metrics, judge_version_ids=None):
+    session.sql("USE DATABASE {{db}}").collect()
+    if judge_version_ids:
+        judges = session.sql(
+            "SELECT j.JUDGE_VERSION_ID, j.METRIC, j.MODEL, j.PROMPT, m.APPLIES_TO FROM {{fw}}.JUDGE_VERSIONS j "
+            "JOIN {{fw}}.METRICS m ON m.AGENT_ID = j.AGENT_ID AND m.METRIC = j.METRIC "
+            "WHERE j.AGENT_ID = ? AND ARRAY_CONTAINS(j.JUDGE_VERSION_ID::VARIANT, PARSE_JSON(?))",
+            params=[agent_id, json.dumps(list(judge_version_ids))]).collect()
+    else:
+        judges = session.sql(
+            "SELECT JUDGE_VERSION_ID, METRIC, MODEL, PROMPT, APPLIES_TO FROM {{fw}}.V_ACTIVE_JUDGES "
+            "WHERE AGENT_ID = ? AND TIER = 'B'", params=[agent_id]).collect()
+    if metrics:
+        judges = [j for j in judges if j["METRIC"] in metrics]
+    ids_filter = ""
+    if request_ids:
+        ids_filter = "AND t.REQUEST_ID IN (" + ",".join(lit(r) for r in request_ids) + ")"
+    out = {}
+    for j in judges:
+        applies = ""
+        if j["APPLIES_TO"] == "DATA":
+            applies = "AND COALESCE(ti.N_TOOL_STEPS, 0) > 0"
+        pe = prompt_expr(j["PROMPT"])
+        sql = f"""
+INSERT INTO {{fw}}.SCORES (AGENT_ID, REQUEST_ID, METRIC, JUDGE_VERSION_ID, RAW_SCORE, SCORE, REASON)
+WITH todo AS (
+    SELECT t.AGENT_ID, t.REQUEST_ID, {pe} AS PROMPT
+    {TRACE_FROM}
+    WHERE t.AGENT_ID = {lit(agent_id)} AND t.QUESTION IS NOT NULL AND t.ANSWER IS NOT NULL {applies} {ids_filter}
+      AND NOT EXISTS (SELECT 1 FROM {{fw}}.SCORES s WHERE s.AGENT_ID = t.AGENT_ID AND s.REQUEST_ID = t.REQUEST_ID
+                      AND s.JUDGE_VERSION_ID = {lit(j['JUDGE_VERSION_ID'])})
+    ORDER BY IFF(t.SOURCE = 'PROD', 0, 1), t.START_TS DESC   -- production first: lab runs are newer and would crowd it out
+    LIMIT {int(max_traces)}
+), scored AS (
+    SELECT AGENT_ID, REQUEST_ID,
+           AI_COMPLETE(model => {lit(j['MODEL'])}, prompt => PROMPT, response_format => {SCHEMA}) AS R
+    FROM todo
+)
+SELECT AGENT_ID, REQUEST_ID, {lit(j['METRIC'])}, {lit(j['JUDGE_VERSION_ID'])},
+       TRY_TO_DOUBLE(R:score::STRING), {SNAP}, R:reason::STRING
+FROM scored WHERE TRY_TO_DOUBLE(R:score::STRING) IS NOT NULL"""
+        res = session.sql(sql).collect()
+        out[j["JUDGE_VERSION_ID"]] = int(res[0][0]) if res else 0
+    total = sum(out.values())
+    session.sql("""MERGE INTO {{fw}}.WATERMARKS w USING (SELECT ? AS A) s ON w.AGENT_ID = s.A AND w.STEP = 'judge'
+        WHEN MATCHED THEN UPDATE SET LAST_RUN = CURRENT_TIMESTAMP(), ROWS_DONE = COALESCE(w.ROWS_DONE, 0) + ?,
+             LAST_TS = (SELECT MAX(SCORED_AT) FROM {{fw}}.SCORES WHERE AGENT_ID = s.A)
+        WHEN NOT MATCHED THEN INSERT (AGENT_ID, STEP, LAST_TS, ROWS_DONE) VALUES (s.A, 'judge', CURRENT_TIMESTAMP(), ?)""",
+        params=[agent_id, total, total]).collect()
+    return {"scored": out, "total": total}
+$$;
+
+-- Dry run of a draft judge prompt on chosen traces (the app's judge editor). Same prompt assembly and model as
+-- SCORE_TRACES, but nothing is written: returns score + reason per trace and the filled prompt of the first trace.
+CREATE OR REPLACE PROCEDURE {{fw}}.PREVIEW_JUDGE(AGENT_ID STRING, PROMPT STRING, REQUEST_IDS ARRAY)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json
+{{ JUDGE_PY }}
+
+def run(session, agent_id, prompt, request_ids):
+    session.sql("USE DATABASE {{db}}").collect()
+    ids = [str(r) for r in (request_ids or [])][:20]
+    if not ids:
+        return {"results": [], "prompt_example": None}
+    m = session.sql("SELECT VALUE::STRING FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ? AND KEY = 'judge_model'",
+                    params=[agent_id]).collect()
+    model = m[0][0] if m else "claude-sonnet-4-6"
+    rows = session.sql(f"""
+WITH todo AS (
+    SELECT t.REQUEST_ID, {prompt_expr(prompt)} AS PROMPT
+    {TRACE_FROM}
+    WHERE t.AGENT_ID = {lit(agent_id)} AND t.REQUEST_ID IN ({",".join(lit(r) for r in ids)})
+), scored AS (
+    SELECT REQUEST_ID, PROMPT, AI_COMPLETE(model => {lit(model)}, prompt => PROMPT, response_format => {SCHEMA}) AS R FROM todo
+)
+SELECT REQUEST_ID, LEFT(PROMPT, 30000) AS PROMPT, TRY_TO_DOUBLE(R:score::STRING) AS RAW, {SNAP} AS SCORE, R:reason::STRING AS REASON
+FROM scored""").collect()
+    return {"model": model,
+            "results": [{"request_id": r["REQUEST_ID"], "raw": r["RAW"], "score": r["SCORE"], "reason": r["REASON"]} for r in rows],
+            "prompt_example": rows[0]["PROMPT"] if rows else None}
+$$;
+
+{% if agent_id %}
+CALL {{fw}}.SEED_JUDGES('{{agent_id}}');
+{% endif %}

@@ -1,0 +1,260 @@
+-- 13 What actually answered: data assets per trace, extracted from the agent's own tool spans (deterministic, no LLM).
+-- For every request, {{fw}}.V_TRACE_STEPS is parsed into the assets the agent touched:
+--   TOOL            the tool that ran (revenue_analyst, data_to_chart, ...)
+--   SEMANTIC_VIEW   the semantic model Cortex Analyst used
+--   SV_MEMBER       semantic-view metrics / dimensions / facts the generated SQL used. Cortex Analyst SQL projects each
+--                   logical table as a CTE (WITH __opportunities AS (SELECT <cols> FROM <base>)), so a dimension or fact
+--                   matches when its column is projected, and a metric matches when every column it references is
+--                   projected and every literal in its expression ('Closed Won', 'New', ...) appears in the SQL.
+--   BASE_TABLE      fully qualified tables in the executed SQL
+--   VERIFIED_QUERY  the VQR Cortex Analyst reported using (closest VQR by SQL similarity)
+--   ONTOLOGY_TERM   Business Ontology glossary lookups (SYSTEM$GET_GLOSSARY_TERM('<domain>.<term>'))
+--   SENSE           Cortex Sense lookups (the query text is kept as detail)
+--   SEARCH, CHART   catalog search and chart-generation calls
+-- {{fw}}.TRACE_ASSETS stores ids + derived values only; question/answer text stays in the events table.
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+
+CREATE TABLE IF NOT EXISTS {{fw}}.TRACE_ASSETS (
+    AGENT_ID     STRING NOT NULL,
+    REQUEST_ID   STRING NOT NULL,
+    ASSET_TYPE   STRING NOT NULL,   -- TOOL | SEMANTIC_VIEW | SV_MEMBER | BASE_TABLE | VERIFIED_QUERY | ONTOLOGY_TERM | SENSE | SEARCH | CHART
+    ASSET_ID     STRING NOT NULL,   -- tool:<name> | sv:<fqn> | m:<sv fqn>:<TABLE.MEMBER> | t:<fqn> | vqr:<sv fqn>:<name> | bo:<term> | ...
+    ASSET_NAME   STRING,
+    ASSET_KIND   STRING,            -- METRIC | DIMENSION | FACT for SV_MEMBER; tool type for TOOL
+    PARENT_ID    STRING,            -- SV_MEMBER -> sv:..., SEMANTIC_VIEW -> tool:..., VERIFIED_QUERY -> sv:...
+    METHOD       STRING,            -- reported (from span attributes) | inferred (parsed from SQL)
+    DETAIL       VARIANT,
+    EXTRACTED_AT TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP()
+);
+
+-- Which business concept an asset is the governed definition of: a Business Ontology term with the concept's name or
+-- synonym, or a semantic-view metric that is the concept's binding or carries its name. Lets eval results be cut by
+-- "concepts the agent USED to answer" as well as "concepts ASKED in the question" ({{fw}}.CONCEPT_MAP).
+CREATE TABLE IF NOT EXISTS {{fw}}.ASSET_CONCEPT (
+    AGENT_ID   STRING NOT NULL,
+    ASSET_ID   STRING NOT NULL,
+    CONCEPT_ID STRING NOT NULL,
+    METHOD     STRING            -- ontology_term_name|_synonym | member_binding | entity_table | metric_binding|_name|_synonym
+);
+
+-- (trace, business concept, source): ASKED = resolved from the question text; USED = the trace's tool calls touched the
+-- concept's governed definition.
+CREATE OR REPLACE VIEW {{fw}}.V_TRACE_CONCEPT_SOURCE AS
+SELECT DISTINCT m.AGENT_ID, m.SOURCE_ID AS REQUEST_ID, m.CONCEPT_ID, 'ASKED' AS SOURCE
+FROM {{fw}}.CONCEPT_MAP m WHERE m.SOURCE = 'TRACE' AND m.LAYER = 'business'
+UNION
+SELECT DISTINCT ta.AGENT_ID, ta.REQUEST_ID, ac.CONCEPT_ID, 'USED'
+FROM {{fw}}.TRACE_ASSETS ta
+JOIN {{fw}}.ASSET_CONCEPT ac ON ac.AGENT_ID = ta.AGENT_ID AND ac.ASSET_ID = ta.ASSET_ID;
+
+CREATE OR REPLACE PROCEDURE {{fw}}.EXTRACT_ASSETS(AGENT_ID STRING)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import difflib, json, re
+
+A = "snow.ai.observability.agent.tool."
+FQN = re.compile(r'(?:FROM|JOIN)\s+((?:"?[A-Za-z0-9_$]+"?\.){2}"?[A-Za-z0-9_$]+"?)', re.I)
+CTE = re.compile(r'__([A-Za-z0-9_]+)\s+AS\s*\(\s*SELECT\s+(.*?)\s+FROM\s+((?:"?[A-Za-z0-9_$]+"?\.){2}"?[A-Za-z0-9_$]+"?)', re.I | re.S)
+GLOSS = re.compile(r"GET_GLOSSARY_TERM\(\s*'([^']+)'", re.I)
+LIT = re.compile(r"'([^']*)'")
+COLREF = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b')
+
+def as_obj(v):
+    if isinstance(v, str):
+        try:
+            return json.loads(v)
+        except ValueError:
+            return v
+    return v
+
+def norm(s):
+    return re.sub(r"\s+", " ", (s or "").lower()).strip()
+
+def cte_columns(sql):
+    """{logical_table_lower: (set(physical cols + aliases), base fqn)} from Cortex Analyst CTEs."""
+    out = {}
+    for t, cols, base in CTE.findall(sql or ""):
+        names = set()
+        for part in cols.split(","):
+            toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", part)
+            if toks:
+                names.add(toks[0].lower())
+                names.add(toks[-1].lower())
+        out[t.lower()] = (names, base.replace('"', '').upper())
+    return out
+
+def member_roles(sql, kind, names):
+    """How the analyst SQL used a member: measure (aggregated / a metric), filter (WHERE/HAVING), group (GROUP BY), select."""
+    low = re.sub(r"\s+", " ", (sql or "").lower())
+    pat = r"\b(" + "|".join(re.escape(n) for n in names if n) + r")\b"
+    if not names or not re.search(pat, low):
+        return ["measure"] if kind == "METRIC" else []
+    roles = set()
+    for m in re.finditer(r"\b(where|having) (.*?)(?=\b(group by|order by|limit|qualify|window|union)\b|\)\s*(select|,|$)|$)", low):
+        if re.search(pat, m.group(2)):
+            roles.add("filter")
+    for m in re.finditer(r"\bgroup by (.*?)(?=\b(order by|limit|having|qualify|union)\b|\)|$)", low):
+        if re.search(pat, m.group(1)):
+            roles.add("group")
+    if kind == "METRIC" or re.search(r"\b(sum|count|avg|min|max|median|count_if|approx_count_distinct)\s*\([^()]*" + pat, low):
+        roles.add("measure")
+    if not roles:
+        roles.add("select")
+    return sorted(roles)
+
+def run(session, agent_id):
+    session.sql("USE DATABASE {{db}}").collect()
+    # semantic-view members: {sv: {"TABLE.MEMBER": {kind, expr, table}}}
+    members = {}
+    for r in session.sql("""SELECT SV_FQN, OBJECT_KIND, TABLE_NAME, MEMBER_NAME,
+                                   MAX(IFF(PROPERTY = 'EXPRESSION', VALUE, NULL)) AS EXPR
+                            FROM {{fw}}.SV_MEMBERS WHERE AGENT_ID = ? AND OBJECT_KIND IN ('METRIC', 'DIMENSION', 'FACT')
+                            GROUP BY 1, 2, 3, 4""", params=[agent_id]).collect():
+        members.setdefault(r["SV_FQN"].upper(), {})[f"{r['TABLE_NAME']}.{r['MEMBER_NAME']}".upper()] = {
+            "kind": r["OBJECT_KIND"], "expr": r["EXPR"] or "", "table": (r["TABLE_NAME"] or "").lower(),
+            "member": (r["MEMBER_NAME"] or "").lower()}
+    vqrs = {}
+    for r in session.sql("SELECT SV_FQN, NAME, QUESTION, SQL FROM {{fw}}.VQRS WHERE AGENT_ID = ?", params=[agent_id]).collect():
+        vqrs.setdefault((r["SV_FQN"] or "").upper(), []).append((r["NAME"] or r["QUESTION"], r["QUESTION"], norm(r["SQL"])))
+    tool_types = {r[0]: r[1] for r in session.sql(
+        "SELECT TOOL_NAME, ANY_VALUE(TOOL_TYPE) FROM {{fw}}.TOOLS WHERE AGENT_ID = ? GROUP BY 1", params=[agent_id]).collect()}
+    steps = session.sql(f"""
+        SELECT REQUEST_ID, STEP_KIND, TOOL_NAME, TOOL_ARGS::STRING AS ARGS, SQL_TEXT, SEARCH_QUERY,
+               ATTRS:"{A}name"::STRING AS ATTR_TOOL,
+               ATTRS:"{A}sql_execution.analyst_tool_name"::STRING AS ANALYST_TOOL,
+               COALESCE(ATTRS:"{A}cortex_analyst.semantic_model"::STRING, ATTRS:"{A}semantic_context.semantic_model"::STRING) AS SM,
+               ATTRS:"{A}sql_execution.final_sql"::STRING AS FINAL_SQL,
+               ATTRS:"{A}sql_execution.verified_query_used"::STRING AS VQ_USED,
+               ATTRS:"{A}cortex_sense.query"::STRING AS SENSE_Q,
+               ATTRS:"{A}chart_generation.status"::STRING AS CHART_STATUS
+        FROM {{fw}}.V_TRACE_STEPS WHERE AGENT_ID = ?""", params=[agent_id]).collect()
+    rows = {}
+
+    def add(req, atype, aid, name, kind=None, parent=None, method="reported", detail=None):
+        key = (req, aid)
+        if key in rows:
+            if detail and rows[key][7] is not None:
+                rows[key][7].setdefault("n", 1)
+                rows[key][7]["n"] += 1
+            return
+        rows[key] = [req, atype, aid, name, kind, parent, method, dict(detail or {})]
+
+    for s in steps:
+        req = s["REQUEST_ID"]
+        tool = s["ANALYST_TOOL"] or s["TOOL_NAME"] or s["ATTR_TOOL"]
+        if tool and not tool.startswith("system_"):
+            add(req, "TOOL", f"tool:{tool}", tool, tool_types.get(tool))
+        text = " ".join(x for x in (s["ARGS"], s["SQL_TEXT"]) if x)
+        for term in GLOSS.findall(text):
+            t = term.split(".", 1)[-1].strip()
+            add(req, "ONTOLOGY_TERM", f"bo:{t.lower()}", t, detail={"term": term})
+        if s["SENSE_Q"]:
+            add(req, "SENSE", f"sense:{tool or 'cortex_sense'}", tool or "Cortex Sense", parent=f"tool:{tool}" if tool else None,
+                detail={"queries": [s["SENSE_Q"]]})
+        if s["SEARCH_QUERY"] and tool:
+            add(req, "SEARCH", f"search:{tool}", tool, parent=f"tool:{tool}", detail={"query": s["SEARCH_QUERY"]})
+        if s["CHART_STATUS"] is not None:
+            add(req, "CHART", f"chart:{tool or 'data_to_chart'}", tool or "data_to_chart", parent=f"tool:{tool}" if tool else None)
+        sql = s["FINAL_SQL"] or s["SQL_TEXT"]
+        if not sql:
+            continue
+        sm = (s["SM"] or "").upper()
+        if sm and "." in sm:
+            add(req, "SEMANTIC_VIEW", f"sv:{sm}", sm.split(".")[-1], parent=f"tool:{tool}" if tool else None)
+        for fq in {m.replace('"', '').upper() for m in FQN.findall(sql)}:
+            if fq != sm:
+                add(req, "BASE_TABLE", f"t:{fq}", fq.split(".")[-1], method="inferred", detail={"fqn": fq})
+        if sm in members:
+            ctes = cte_columns(sql)
+            low = sql.lower()
+            lits = {x.lower() for x in LIT.findall(sql)}
+            for key, m in members[sm].items():
+                cols, _ = ctes.get(m["table"], (set(), None))
+                if not cols:
+                    continue
+                if m["kind"] in ("DIMENSION", "FACT"):
+                    expr_cols = {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", m["expr"])} - {"case", "when", "then", "else", "end", "and", "or", "not", "null", "is", "in", "true", "false"}
+                    hit = m["member"] in cols or (expr_cols and expr_cols <= cols)
+                else:
+                    refs = COLREF.findall(m["expr"])
+                    need = [(t.lower(), c.lower()) for t, c in refs]
+                    ok_cols = need and all(c in ctes.get(t, (set(), None))[0] for t, c in need)
+                    mlits = {x.lower() for x in LIT.findall(m["expr"])}
+                    hit = bool(ok_cols) and mlits <= lits
+                if hit:
+                    mname = key.split(".", 1)[-1].lower()
+                    roles = member_roles(sql, m["kind"], {mname, *(cols & {mname})})
+                    add(req, "SV_MEMBER", f"m:{sm}:{key}", key, m["kind"], f"sv:{sm}", "inferred",
+                        detail={"roles": roles, "logical_table": m["table"].upper(), "base": ctes.get(m["table"], (None, None))[1]})
+            if (s["VQ_USED"] or "").lower() == "true" and vqrs.get(sm):
+                best = max(vqrs[sm], key=lambda v: difflib.SequenceMatcher(None, v[2], norm(sql)).ratio())
+                add(req, "VERIFIED_QUERY", f"vqr:{sm}:{best[0]}", best[1] or best[0], parent=f"sv:{sm}")
+    session.sql("DELETE FROM {{fw}}.TRACE_ASSETS WHERE AGENT_ID = ?", params=[agent_id]).collect()
+    out = [[agent_id, *r[:7], json.dumps(r[7]) if r[7] else None] for r in rows.values()]
+    if out:
+        df = session.create_dataframe(out, schema=["AGENT_ID", "REQUEST_ID", "ASSET_TYPE", "ASSET_ID", "ASSET_NAME",
+                                                   "ASSET_KIND", "PARENT_ID", "METHOD", "DETAIL_JSON"])
+        df.create_or_replace_temp_view("TMP_TRACE_ASSETS")
+        session.sql("""INSERT INTO {{fw}}.TRACE_ASSETS (AGENT_ID, REQUEST_ID, ASSET_TYPE, ASSET_ID, ASSET_NAME, ASSET_KIND,
+                                                         PARENT_ID, METHOD, DETAIL)
+                       SELECT AGENT_ID, REQUEST_ID, ASSET_TYPE, ASSET_ID, ASSET_NAME, ASSET_KIND, PARENT_ID, METHOD,
+                              TRY_PARSE_JSON(DETAIL_JSON) FROM TMP_TRACE_ASSETS""").collect()
+    # governed definitions: asset -> business concept
+    def nk(x):
+        return re.sub(r"[^a-z0-9]", "", (x or "").lower())
+    concepts = session.sql("""SELECT CONCEPT_ID, NAME, SYNONYMS, BINDING FROM {{fw}}.CONCEPTS
+                              WHERE AGENT_ID = ? AND LAYER = 'business' AND STATUS <> 'retired'""", params=[agent_id]).collect()
+    by_name, by_syn, by_member, by_full, by_entity = {}, {}, {}, {}, {}
+    for c in concepts:
+        by_name.setdefault(nk(c["NAME"]), c["CONCEPT_ID"])
+        for sy in (as_obj(c["SYNONYMS"]) or []):
+            by_syn.setdefault(nk(sy), c["CONCEPT_ID"])
+        b = as_obj(c["BINDING"]) or {}
+        m = isinstance(b, dict) and (b.get("metric") or b.get("member"))
+        if m:
+            by_member.setdefault(nk(str(m).split(".")[-1]), c["CONCEPT_ID"])
+            by_full.setdefault(nk(m), c["CONCEPT_ID"])
+            if "." in str(m) and str(m).upper().endswith("_PK"):   # entity concept: any use of its logical table counts
+                by_entity.setdefault(nk(str(m).split(".")[0]), c["CONCEPT_ID"])
+    links = {}
+    for r in rows.values():
+        atype, aid, name, kind = r[1], r[2], r[3], r[4]
+        if atype == "ONTOLOGY_TERM":
+            k = nk(name)
+            hit = (by_name.get(k), "ontology_term_name") if k in by_name else (by_syn.get(k), "ontology_term_synonym")
+        elif atype == "SV_MEMBER" and nk(name) in by_full:
+            hit = (by_full[nk(name)], "member_binding")
+        elif atype == "SV_MEMBER" and kind != "METRIC" and "." in str(name) and nk(str(name).split(".")[0]) in by_entity:
+            hit = (by_entity[nk(str(name).split(".")[0])], "entity_table")
+        elif atype == "SV_MEMBER" and kind == "METRIC":
+            k = nk(str(name).split(".")[-1])
+            hit = ((by_member.get(k), "metric_binding") if k in by_member else (by_name.get(k), "metric_name") if k in by_name
+                   else (by_syn.get(k), "metric_synonym"))
+        else:
+            continue
+        if hit[0]:
+            links[(aid, hit[0])] = hit[1]
+    session.sql("DELETE FROM {{fw}}.ASSET_CONCEPT WHERE AGENT_ID = ?", params=[agent_id]).collect()
+    if links:
+        session.create_dataframe([[agent_id, a, c, m] for (a, c), m in links.items()],
+                                 schema=["AGENT_ID", "ASSET_ID", "CONCEPT_ID", "METHOD"]).write.save_as_table(
+            "{{fw}}.ASSET_CONCEPT", mode="append", column_order="name")
+    by_type = {}
+    for r in rows.values():
+        by_type[r[1]] = by_type.get(r[1], 0) + 1
+    return {"ok": True, "traces": len({r[0] for r in rows.values()}), "rows": len(out), "by_type": by_type,
+            "governed_links": len(links)}
+$$;
+
+-- add the step to the default loop right after resolve (only when the loop still has the shipped default)
+UPDATE {{fw}}.SETTINGS
+SET VALUE = PARSE_JSON('["resolve","assets","judge","mine","link_runs","escalate","facts","experiment_compute"]')
+WHERE KEY = 'loop_steps'
+  AND VALUE = PARSE_JSON('["resolve","judge","mine","link_runs","escalate","facts","experiment_compute"]');

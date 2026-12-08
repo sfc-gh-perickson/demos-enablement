@@ -1,0 +1,195 @@
+-- OBS: views only over V_RAW_EVENTS (per-agent GET_AI_OBSERVABILITY_EVENTS, see REBUILD_OBS in 00_schemas). Nothing is copied.
+-- Agent identity on spans:  record_attributes."snow.ai.observability.{database,schema,object}.name"
+-- Request id:               record_attributes."ai.observability.record_id"  (== Agent span "request_id")
+-- Eval vs production:       record_attributes."snow.ai.observability.run.name" is set only for AI Evaluation runs.
+-- All views are scoped to agents registered in {{fw}}.AGENTS and carry AGENT_ID, and honour trace_scope / trace_since.
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+CALL {{fw}}.REBUILD_OBS();   -- V_RAW_EVENTS current with AGENTS before the views are (re)created
+
+CREATE OR REPLACE VIEW {{fw}}.V_EVENTS AS
+SELECT a.AGENT_ID,
+       e.RECORD_ATTRIBUTES:"ai.observability.record_id"::STRING          AS REQUEST_ID,
+       e.TRACE:trace_id::STRING                                          AS TRACE_ID,
+       e.TRACE:span_id::STRING                                           AS SPAN_ID,
+       e.RECORD:parent_span_id::STRING                                   AS PARENT_SPAN_ID,
+       e.RECORD_TYPE, e.RECORD:name::STRING                              AS SPAN_NAME,
+       e.START_TIMESTAMP, e.TIMESTAMP                                    AS TS,
+       e.RECORD_ATTRIBUTES:"snow.ai.observability.run.name"::STRING      AS RUN_NAME,
+       e.RECORD_ATTRIBUTES:"snow.ai.observability.object.version.name"::STRING AS VERSION_NAME,
+       e.RECORD_ATTRIBUTES:"snow.ai.observability.object.version.alias"::STRING AS ALIAS,
+       e.RESOURCE_ATTRIBUTES:"snow.user.name"::STRING                    AS USER_NAME,
+       e.RECORD_ATTRIBUTES AS ATTRS, e.VALUE, COALESCE(sc.SCOPE, 'all') AS TRACE_SCOPE
+FROM {{fw}}.V_RAW_EVENTS e
+JOIN {{fw}}.AGENTS a ON a.AGENT_ID = e.AGENT_ID
+-- trace_scope / trace_since ({{fw}}.SETTINGS) limit what every downstream view, and so every step, sees
+LEFT JOIN (SELECT AGENT_ID, MAX(IFF(KEY = 'trace_scope', VALUE::STRING, NULL)) AS SCOPE,
+                  MAX(IFF(KEY = 'trace_since', TRY_TO_TIMESTAMP_LTZ(VALUE::STRING), NULL)) AS SINCE
+           FROM {{fw}}.V_SETTINGS WHERE KEY IN ('trace_scope', 'trace_since') GROUP BY 1) sc ON sc.AGENT_ID = a.AGENT_ID
+-- eval_set: drop discovered runs LINK_RUNS checked and could not match to an eval-set version (COVERED = 0).
+-- Runs the flywheel started are eval-set runs by construction; runs LINK_RUNS has not seen yet stay in until it has.
+LEFT JOIN {{fw}}.RUNS xr ON sc.SCOPE = 'eval_set' AND xr.AGENT_ID = a.AGENT_ID AND xr.ORIGIN = 'DISCOVERED'
+ AND xr.COVERED = 0
+ AND xr.RUN_NAME = e.RECORD_ATTRIBUTES:"snow.ai.observability.run.name"::STRING
+WHERE (COALESCE(sc.SCOPE, 'all') = 'all' OR e.RECORD_ATTRIBUTES:"snow.ai.observability.run.name" IS NOT NULL)
+  AND xr.RUN_NAME IS NULL
+  AND (sc.SINCE IS NULL OR e.START_TIMESTAMP >= sc.SINCE);
+
+-- Ordered step trace for judges and the trace explorer. One row per span of a request.
+CREATE OR REPLACE VIEW {{fw}}.V_TRACE_STEPS AS
+SELECT AGENT_ID, REQUEST_ID, TRACE_ID, SPAN_ID, PARENT_SPAN_ID, SPAN_NAME, START_TIMESTAMP, TS,
+       CASE WHEN SPAN_NAME LIKE 'ReasoningAgentStepPlanning%'          THEN 'PLANNING'
+            WHEN SPAN_NAME LIKE 'ReasoningAgentStepResponseGeneration%' THEN 'RESPONSE'
+            WHEN SPAN_NAME LIKE 'SemanticContextTool%'                  THEN 'SEMANTIC_CONTEXT'
+            WHEN SPAN_NAME LIKE 'SystemExecuteSQLTool%' OR SPAN_NAME LIKE 'SqlExecution%' THEN 'SQL'
+            WHEN SPAN_NAME LIKE 'CortexSearch%'                         THEN 'SEARCH'
+            WHEN SPAN_NAME LIKE 'ToolCall-%' OR SPAN_NAME LIKE 'ServerSkillTool%' OR SPAN_NAME LIKE 'CortexChartTool%' THEN 'TOOL'
+            WHEN SPAN_NAME IN ('Agent', 'AgentV2RequestResponseInfo')   THEN 'ROOT'
+            ELSE 'OTHER' END                                                            AS STEP_KIND,
+       ATTRS:"snow.ai.observability.agent.planning.step_number"::NUMBER                 AS STEP_NUMBER,
+       COALESCE(IFF(LEFT(ATTRS:"snow.ai.observability.agent.planning.tool_selection.name"::STRING, 1) = '[',
+                    TRY_PARSE_JSON(ATTRS:"snow.ai.observability.agent.planning.tool_selection.name"::STRING)[0],
+                    ATTRS:"snow.ai.observability.agent.planning.tool_selection.name"),
+                ATTRS:"snow.ai.observability.agent.tool.sql_execution.analyst_tool_name",
+                ATTRS:"snow.ai.observability.agent.tool.cortex_search.name",
+                IFF(SPAN_NAME LIKE 'ToolCall-%', TO_VARIANT(SUBSTR(SPAN_NAME, 10)), NULL),
+                IFF(SPAN_NAME LIKE 'SemanticContextTool_%', TO_VARIANT(SUBSTR(SPAN_NAME, 21)), NULL))::STRING AS TOOL_NAME,
+       ATTRS:"snow.ai.observability.agent.planning.tool_selection.type"::STRING         AS TOOL_TYPE,
+       ATTRS:"snow.ai.observability.agent.planning.tool_selection.argument.value"       AS TOOL_ARGS,
+       ATTRS:"snow.ai.observability.agent.planning.model"::STRING                       AS MODEL,
+       COALESCE(ATTRS:"snow.ai.observability.agent.tool.sql_execution.final_sql",
+                ATTRS:"snow.ai.observability.agent.tool.sql_execution.query")::STRING   AS SQL_TEXT,
+       ATTRS:"snow.ai.observability.agent.tool.sql_execution.verified_query_used"::STRING AS VERIFIED_QUERY_USED,
+       ATTRS:"snow.ai.observability.agent.tool.cortex_search.query"::STRING             AS SEARCH_QUERY,
+       LEFT(COALESCE(ATTRS:"snow.ai.observability.agent.tool.sql_execution.result",
+                     ATTRS:"snow.ai.observability.agent.tool.cortex_search.results",
+                     ATTRS:"snow.ai.observability.agent.planning.tool_execution.results")::STRING, 4000) AS RESULT_TEXT,
+       ATTRS:"snow.ai.observability.agent.planning.response"::STRING                    AS STEP_RESPONSE,
+       ATTRS:"snow.ai.observability.agent.planning.thinking_response"::STRING           AS THINKING,
+       COALESCE(ATTRS:"snow.ai.observability.agent.planning.status",
+                ATTRS:"snow.ai.observability.agent.tool.sql_execution.status",
+                ATTRS:"snow.ai.observability.agent.tool.cortex_search.status",
+                ATTRS:"snow.ai.observability.agent.tool.semantic_context.status",
+                ATTRS:"snow.ai.observability.agent.status")::STRING                     AS STATUS,
+       COALESCE(ATTRS:"snow.ai.observability.agent.tool.sql_execution.status.description",
+                ATTRS:"snow.ai.observability.agent.tool.semantic_context.status.description")::STRING AS STATUS_DESCRIPTION,
+       COALESCE(ATTRS:"snow.ai.observability.agent.planning.duration",
+                ATTRS:"snow.ai.observability.agent.tool.sql_execution.duration",
+                ATTRS:"snow.ai.observability.agent.tool.cortex_search.duration",
+                ATTRS:"snow.ai.observability.agent.tool.semantic_context.duration")::NUMBER AS DURATION_MS,
+       ATTRS:"snow.ai.observability.agent.planning.token_count.input"::NUMBER           AS INPUT_TOKENS,
+       ATTRS:"snow.ai.observability.agent.planning.token_count.output"::NUMBER          AS OUTPUT_TOKENS,
+       ATTRS:"snow.ai.observability.agent.planning.token_count.total"::NUMBER           AS TOTAL_TOKENS,
+       ATTRS
+FROM {{fw}}.V_EVENTS
+WHERE RECORD_TYPE = 'SPAN' AND REQUEST_ID IS NOT NULL
+  AND SPAN_NAME NOT IN ('ai.observability.llm.span', 'CortexAgentGroundTruth', 'LLM Suggested Queries');
+
+-- One row per agent request (the AgentV2RequestResponseInfo root span), eval and production alike.
+CREATE OR REPLACE VIEW {{fw}}.V_TRACES AS
+WITH steps AS (
+    SELECT REQUEST_ID,
+           COUNT_IF(STEP_KIND = 'PLANNING')                                   AS N_PLANNING_STEPS,
+           SUM(TOTAL_TOKENS)                                                  AS TOTAL_TOKENS,
+           ARRAY_UNIQUE_AGG(TOOL_NAME)                                        AS TOOLS_USED,
+           COUNT_IF(STEP_KIND = 'SQL')                                        AS N_SQL,
+           COUNT_IF(STEP_KIND = 'SQL' AND STATUS IS NOT NULL AND STATUS NOT ILIKE 'SUCCESS%') AS N_SQL_ERRORS,
+           MAX(MODEL)                                                         AS MODEL
+    FROM {{fw}}.V_TRACE_STEPS GROUP BY REQUEST_ID
+)
+SELECT e.AGENT_ID, e.REQUEST_ID, e.TRACE_ID, e.START_TIMESTAMP AS START_TS, e.TS,
+       e.VERSION_NAME,
+       COALESCE(e.ALIAS, v.ALIAS)                                                       AS ALIAS,
+       e.RUN_NAME,
+       -- SOURCE = the traffic being analysed (PROD) vs eval runs used as the reference (EVAL). With trace_scope eval /
+       -- eval_set production is filtered out above and the in-scope eval runs ARE the analysed traffic, so every
+       -- production page, fact and step reads them unchanged. Use RUN_NAME / IS_EVAL_RUN to ask "was this an eval run?".
+       IFF(e.RUN_NAME IS NULL OR e.TRACE_SCOPE <> 'all', 'PROD', 'EVAL')                AS SOURCE,
+       e.RUN_NAME IS NOT NULL                                                           AS IS_EVAL_RUN,
+       e.USER_NAME,
+       NULLIF(e.ATTRS:"snow.ai.observability.agent.thread_id"::STRING, '0')             AS THREAD_ID,
+       NULLIF(e.ATTRS:"snow.ai.observability.agent.parent_message_id"::STRING, '0')     AS PARENT_MESSAGE_ID,
+       e.ATTRS:"snow.ai.observability.agent.first_message_in_thread"::STRING           AS FIRST_MESSAGE_IN_THREAD,
+       COALESCE(e.ATTRS:"ai.observability.record_root.input",
+                e.ATTRS:"snow.ai.observability.agent.messages")::STRING                AS QUESTION,
+       COALESCE(e.ATTRS:"snow.ai.observability.agent.response",
+                e.ATTRS:"ai.observability.record_root.output")::STRING                 AS ANSWER,
+       e.ATTRS:"snow.ai.observability.agent.status"::STRING                            AS STATUS,
+       e.ATTRS:"snow.ai.observability.agent.status.code"::STRING                       AS STATUS_CODE,
+       e.ATTRS:"snow.ai.observability.agent.duration"::NUMBER                          AS DURATION_MS,
+       s.N_PLANNING_STEPS, s.TOTAL_TOKENS, s.TOOLS_USED, s.N_SQL, s.N_SQL_ERRORS, s.MODEL
+FROM {{fw}}.V_EVENTS e
+LEFT JOIN steps s ON s.REQUEST_ID = e.REQUEST_ID
+LEFT JOIN {{fw}}.AGENT_VERSIONS v ON v.AGENT_ID = e.AGENT_ID AND v.VERSION_NAME = e.VERSION_NAME
+WHERE e.SPAN_NAME = 'AgentV2RequestResponseInfo' AND e.REQUEST_ID IS NOT NULL;
+
+-- Thumbs up/down posted against a request (CORTEX_AGENT_FEEDBACK events).
+CREATE OR REPLACE VIEW {{fw}}.V_FEEDBACK AS
+SELECT AGENT_ID, REQUEST_ID, TS, USER_NAME,
+       VALUE:positive::BOOLEAN          AS POSITIVE,
+       VALUE:feedback_message::STRING   AS FEEDBACK_MESSAGE,
+       VALUE:categories                 AS CATEGORIES,
+       VALUE:entity_type::STRING        AS ENTITY_TYPE,
+       VALUE                            AS RAW
+FROM {{fw}}.V_EVENTS
+WHERE RECORD_TYPE = 'EVENT' AND SPAN_NAME = 'CORTEX_AGENT_FEEDBACK';
+
+-- Rephrase = next production question in the same thread (or same user when no thread) within the window
+-- and lexically similar. Thresholds come from {{fw}}.V_SETTINGS.
+CREATE OR REPLACE VIEW {{fw}}.V_REPHRASES AS
+WITH t AS (
+    SELECT AGENT_ID, REQUEST_ID, START_TS, QUESTION, ALIAS, COALESCE(THREAD_ID, 'user:' || USER_NAME) AS CONV_KEY
+    FROM {{fw}}.V_TRACES WHERE SOURCE = 'PROD' AND RUN_NAME IS NULL   -- real users only: eval records are independent
+), p AS (
+    SELECT t.*,
+           LEAD(REQUEST_ID) OVER (PARTITION BY AGENT_ID, CONV_KEY ORDER BY START_TS) AS NEXT_REQUEST_ID,
+           LEAD(QUESTION)   OVER (PARTITION BY AGENT_ID, CONV_KEY ORDER BY START_TS) AS NEXT_QUESTION,
+           LEAD(START_TS)   OVER (PARTITION BY AGENT_ID, CONV_KEY ORDER BY START_TS) AS NEXT_TS
+    FROM t
+)
+SELECT p.AGENT_ID, p.REQUEST_ID, p.NEXT_REQUEST_ID AS REPHRASE_REQUEST_ID, p.CONV_KEY, p.ALIAS,
+       p.QUESTION, p.NEXT_QUESTION AS REPHRASE_QUESTION,
+       DATEDIFF('second', p.START_TS, p.NEXT_TS) AS GAP_SEC,
+       JAROWINKLER_SIMILARITY(LOWER(p.QUESTION), LOWER(p.NEXT_QUESTION)) AS SIMILARITY
+FROM p
+JOIN {{fw}}.V_SETTINGS w ON w.AGENT_ID = p.AGENT_ID AND w.KEY = 'rephrase_window_sec'
+JOIN {{fw}}.V_SETTINGS s ON s.AGENT_ID = p.AGENT_ID AND s.KEY = 'rephrase_similarity'
+WHERE p.NEXT_REQUEST_ID IS NOT NULL
+  AND DATEDIFF('second', p.START_TS, p.NEXT_TS) <= w.VALUE::NUMBER
+  AND JAROWINKLER_SIMILARITY(LOWER(p.QUESTION), LOWER(p.NEXT_QUESTION)) >= s.VALUE::NUMBER;
+
+-- Tier-A built-in metric scores from AI Evaluation runs (answer_correctness, logical_consistency, ...).
+CREATE OR REPLACE VIEW {{fw}}.V_EVAL_SCORES AS
+SELECT AGENT_ID, RUN_NAME, VERSION_NAME,
+       ATTRS:"ai.observability.eval.target_record_id"::STRING AS REQUEST_ID,
+       ATTRS:"ai.observability.eval.metric_name"::STRING      AS METRIC_NAME,
+       -- answer_correctness / logical_consistency carry normalized_score; the tool metrics only state it in the explanation
+       COALESCE(TRY_TO_DOUBLE(TRY_PARSE_JSON(ATTRS:"ai.observability.eval.full_metadata"::STRING):normalized_score::STRING),
+                TRY_TO_DOUBLE(REGEXP_SUBSTR(ATTRS:"ai.observability.eval.explanation"::STRING, '\\*\\*Score:\\*\\*\\s*([0-9.]+)', 1, 1, 'e', 1)),
+                TRY_TO_DOUBLE(REGEXP_SUBSTR(ATTRS:"ai.observability.eval.explanation"::STRING, '=\\s*\\*\\*([0-9.]+)\\*\\*', 1, 1, 'e', 1))) AS SCORE,
+       ATTRS:"ai.observability.eval.explanation"::STRING      AS EXPLANATION,
+       ATTRS:"ai.observability.eval.criteria"::STRING         AS CRITERIA,
+       TS
+FROM {{fw}}.V_EVENTS
+WHERE SPAN_NAME = 'ai.observability.llm.span' AND ATTRS:"ai.observability.eval.metric_name" IS NOT NULL
+  AND ATTRS:"ai.observability.eval.full_metadata" IS NOT NULL;
+
+-- Eval ground truth recorded with each eval run record.
+CREATE OR REPLACE VIEW {{fw}}.V_EVAL_GROUND_TRUTH AS
+SELECT AGENT_ID, RUN_NAME, VERSION_NAME, REQUEST_ID,
+       ATTRS:"ai.observability.agent_ground_truth.query_text"::STRING AS QUERY_TEXT,
+       ATTRS:"ai.observability.agent_ground_truth.expected_tools"     AS EXPECTED_TOOLS, TS
+FROM {{fw}}.V_EVENTS WHERE SPAN_NAME = 'CortexAgentGroundTruth';
+
+-- Planted truth for simulated traffic: closest trace with same agent, alias and exact question text.
+CREATE OR REPLACE VIEW {{fw}}.V_SIM_TRUTH AS
+SELECT s.SIM_ID, s.BATCH_ID, s.AGENT_ID, s.ALIAS, s.PERSONA_ID, s.PLANTED_CONCEPTS, s.PLANTED_FAILURE,
+       s.QUESTION_TEXT, s.SENT_AT, t.REQUEST_ID, t.START_TS
+FROM {{fw}}.SIM_RUNS s
+JOIN {{fw}}.V_SETTINGS w ON w.AGENT_ID = s.AGENT_ID AND w.KEY = 'sim_match_window_sec'
+JOIN {{fw}}.V_TRACES t
+  ON t.AGENT_ID = s.AGENT_ID AND t.SOURCE = 'PROD'
+ AND (s.ALIAS IS NULL OR t.ALIAS = s.ALIAS)
+ AND TRIM(t.QUESTION) = TRIM(s.QUESTION_TEXT)
+ AND ABS(DATEDIFF('second', CONVERT_TIMEZONE('UTC', s.SENT_AT)::TIMESTAMP_NTZ, t.START_TS)) <= w.VALUE::NUMBER
+QUALIFY ROW_NUMBER() OVER (PARTITION BY s.SIM_ID ORDER BY ABS(DATEDIFF('millisecond', CONVERT_TIMEZONE('UTC', s.SENT_AT)::TIMESTAMP_NTZ, t.START_TS))) = 1;

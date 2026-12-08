@@ -1,0 +1,248 @@
+-- Multi-concept intent resolver.
+--   {{fw}}.V_TRACES (each turn: question + answer) and {{fw}}.DATASET_ROWS (when present)
+--     -> AI_COMPLETE structured extraction: N intent candidates per source row  -> {{fw}}.INTENT_CANDIDATES
+--     -> AI_EMBED + top-K retrieval per ontology layer                          -> {{fw}}.CANDIDATE_RETRIEVAL
+--     -> one LLM rerank call per source row over all its candidates' options    -> {{fw}}.CONCEPT_MAP (many-to-many)
+-- A trace can (and usually does) map to several concepts: business metric(s) + one intent type + capability(ies).
+-- Incremental: only sources with no candidates yet are processed; {{fw}}.WATERMARKS('RESOLVE') records progress.
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+
+CREATE TABLE IF NOT EXISTS {{fw}}.CANDIDATE_RETRIEVAL (
+    AGENT_ID STRING NOT NULL, SOURCE STRING NOT NULL, SOURCE_ID STRING NOT NULL, CANDIDATE_ID STRING NOT NULL,
+    CONCEPT_ID STRING NOT NULL, LAYER STRING, RANK_IN_LAYER NUMBER, SIM FLOAT,
+    RETRIEVED_AT TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID, CONCEPT_ID)
+);
+
+CREATE OR REPLACE PROCEDURE {{fw}}.RESOLVE_INTENTS(AGENT_ID STRING, MAX_SOURCES NUMBER DEFAULT 200, REPROCESS BOOLEAN DEFAULT FALSE)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json, re
+
+EXTRACT_SCHEMA = {"type": "object", "properties": {"intents": {"type": "array", "items": {"type": "object", "properties": {
+    "intent_text": {"type": "string"}, "evidence_span": {"type": "string"},
+    "layer_hint": {"type": "string", "enum": ["business", "intent_type", "capability"]},
+    "is_primary": {"type": "boolean"}}, "required": ["intent_text", "evidence_span", "layer_hint", "is_primary"]}}},
+    "required": ["intents"]}
+
+RERANK_SCHEMA = {"type": "object", "properties": {"assignments": {"type": "array", "items": {"type": "object", "properties": {
+    "candidate_id": {"type": "string"}, "concept_id": {"type": "string"},
+    "role": {"type": "string", "enum": ["primary", "secondary"]}, "confidence": {"type": "number"}},
+    "required": ["candidate_id", "concept_id", "role", "confidence"]}}}, "required": ["assignments"]}
+
+def setting(session, agent_id, key, default):
+    r = session.sql("SELECT VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ? AND KEY = ?", params=[agent_id, key]).collect()
+    return json.loads(r[0]["VALUE"]) if r and r[0]["VALUE"] is not None else default
+
+def eval_rows_sql(session):
+    """{{fw}}.DATASET_ROWS is owned by the eval step; resolve it only if it exists with a question column."""
+    cols = {r["COLUMN_NAME"] for r in session.sql(
+        "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA='{{fw}}' AND TABLE_NAME='DATASET_ROWS'").collect()}
+    idc = next((c for c in ("ROW_ID", "DATASET_ROW_ID", "QUESTION_ID") if c in cols), None)
+    qc = next((c for c in ("QUESTION", "INPUT_QUERY", "QUESTION_TEXT") if c in cols), None)
+    if not (idc and qc and "AGENT_ID" in cols):
+        return None
+    return (f"SELECT AGENT_ID, 'EVAL_ROW' AS SOURCE, {idc}::STRING AS SOURCE_ID, 1 AS TURN_NO, {qc} AS QUESTION, "
+            f"NULL::STRING AS ANSWER, NULL::TIMESTAMP_LTZ AS TS FROM {{fw}}.DATASET_ROWS")
+
+def run(session, AGENT_ID, MAX_SOURCES, REPROCESS):
+    session.sql("USE DATABASE {{db}}").collect()
+    model = setting(session, AGENT_ID, "extract_model", "claude-sonnet-4-6")
+    emb_model = setting(session, AGENT_ID, "embed_model", "snowflake-arctic-embed-l-v2.0")
+    k = int(setting(session, AGENT_ID, "resolve_top_k", 5))
+    for m in (model, emb_model):  # inlined as literals (AI_EMBED/AI_COMPLETE need literal model names)
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", m):
+            raise ValueError(f"bad model name {m!r}")
+    params = json.dumps({"max_tokens": 4000, "temperature": 0})
+
+    srcs = ["""SELECT AGENT_ID, 'TRACE' AS SOURCE, REQUEST_ID AS SOURCE_ID,
+                      ROW_NUMBER() OVER (PARTITION BY AGENT_ID, COALESCE(NULLIF(THREAD_ID,'0'), REQUEST_ID) ORDER BY START_TS) AS TURN_NO,
+                      QUESTION, ANSWER, TS FROM {{fw}}.V_TRACES WHERE QUESTION IS NOT NULL"""]
+    e = eval_rows_sql(session)
+    if e:
+        srcs.append(e)
+    union = " UNION ALL ".join(srcs)
+
+    if REPROCESS:
+        for t in ("CONCEPT_MAP", "CANDIDATE_RETRIEVAL", "INTENT_CANDIDATES"):
+            session.sql(f"DELETE FROM {{fw}}.{t} WHERE AGENT_ID = ?", params=[AGENT_ID]).collect()
+
+    session.sql(f"""CREATE OR REPLACE TEMPORARY TABLE {{fw}}._WORK AS
+        SELECT s.* FROM ({union}) s
+        WHERE s.AGENT_ID = ? AND NOT EXISTS (SELECT 1 FROM {{fw}}.INTENT_CANDIDATES c
+              WHERE c.AGENT_ID = s.AGENT_ID AND c.SOURCE = s.SOURCE AND c.SOURCE_ID = s.SOURCE_ID)
+          -- eval-run traces inherit their eval-set row's concepts ({{fw}}.LINK_RUNS); no need to resolve them again
+          AND NOT EXISTS (SELECT 1 FROM {{fw}}.CONCEPT_MAP i WHERE i.AGENT_ID = s.AGENT_ID AND s.SOURCE = 'TRACE'
+              AND i.SOURCE = 'TRACE' AND i.SOURCE_ID = s.SOURCE_ID AND i.METHOD = 'EVAL_ROW')
+        ORDER BY IFF(s.SOURCE = 'EVAL_ROW', 0, 1), s.TS DESC NULLS LAST   -- eval-set questions first, then newest traces
+        LIMIT {int(MAX_SOURCES)}""", params=[AGENT_ID]).collect()
+    n_src = session.sql("SELECT COUNT(*) N FROM {{fw}}._WORK").collect()[0]["N"]
+    if n_src == 0:
+        return {"agent_id": AGENT_ID, "sources": 0}
+
+    # Catalog summary for the extractor: keeps intents phrased in the agent's domain.
+    catalog = session.sql("""SELECT LISTAGG(LAYER || ':' || NAME, '; ') WITHIN GROUP (ORDER BY LAYER, NAME) C
+                             FROM {{fw}}.CONCEPTS WHERE AGENT_ID = ? AND STATUS <> 'retired'""", params=[AGENT_ID]).collect()[0]["C"]
+
+    extract_prompt = ("You decompose a user request to an analytics agent into ALL the distinct intents it contains. "
+        "Emit one intent per business metric/entity asked about (layer_hint=business), one for the question shape "
+        "(lookup, breakdown, trend, compare, rank, list, define, explain, forecast, action; layer_hint=intent_type), and one per "
+        "capability the request needs or the agent failed to provide (refusal of out-of-scope asks, clarification of ambiguous "
+        "or relative dates, data the agent does not model; layer_hint=capability). Multi-part questions yield multiple business intents. "
+        "intent_text is a short normalized description; evidence_span is the exact words from the question. Mark exactly one "
+        "business intent is_primary=true.\\nKnown concepts (may be incomplete): " + (catalog or "")[:6000])
+
+    session.sql(f"""INSERT INTO {{fw}}.INTENT_CANDIDATES (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID, TURN_NO, INTENT_TEXT,
+                        EVIDENCE_SPAN, LAYER_HINT, ATTRS, EMB)
+        WITH x AS (
+          SELECT w.*, TRY_PARSE_JSON(AI_COMPLETE('{model}', ? || '\\n\\nQUESTION: ' || w.QUESTION
+                   || COALESCE('\\nAGENT ANSWER (truncated): ' || LEFT(w.ANSWER, 1500), ''),
+                   PARSE_JSON(?), PARSE_JSON(?))::STRING) AS R
+          FROM {{fw}}._WORK w)
+        SELECT x.AGENT_ID, x.SOURCE, x.SOURCE_ID, x.SOURCE_ID || ':' || f.INDEX, x.TURN_NO,
+               f.VALUE:intent_text::STRING, f.VALUE:evidence_span::STRING, f.VALUE:layer_hint::STRING,
+               OBJECT_CONSTRUCT('is_primary', f.VALUE:is_primary, 'model', ?),
+               AI_EMBED('{emb_model}', f.VALUE:intent_text::STRING || ' | ' || f.VALUE:evidence_span::STRING)::VECTOR(FLOAT, 1024)
+        FROM x, LATERAL FLATTEN(INPUT => x.R:intents) f""",
+        params=[extract_prompt, params, json.dumps({"type": "json", "schema": EXTRACT_SCHEMA}), model]).collect()
+
+    # Sources the extractor returned nothing for still get a sentinel candidate so they land in the discovery pool.
+    session.sql(f"""INSERT INTO {{fw}}.INTENT_CANDIDATES (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID, TURN_NO, INTENT_TEXT,
+                        EVIDENCE_SPAN, LAYER_HINT, ATTRS, EMB)
+        SELECT w.AGENT_ID, w.SOURCE, w.SOURCE_ID, w.SOURCE_ID || ':0', w.TURN_NO, w.QUESTION, w.QUESTION, 'business',
+               OBJECT_CONSTRUCT('is_primary', TRUE, 'fallback', TRUE), AI_EMBED('{emb_model}', w.QUESTION)::VECTOR(FLOAT, 1024)
+        FROM {{fw}}._WORK w WHERE NOT EXISTS (SELECT 1 FROM {{fw}}.INTENT_CANDIDATES c
+              WHERE c.AGENT_ID = w.AGENT_ID AND c.SOURCE = w.SOURCE AND c.SOURCE_ID = w.SOURCE_ID)""").collect()
+
+    # Top-K per layer (layer-scoped so a business intent can't crowd out the intent type and vice versa).
+    session.sql(f"""INSERT INTO {{fw}}.CANDIDATE_RETRIEVAL (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID, CONCEPT_ID, LAYER, RANK_IN_LAYER, SIM)
+        SELECT c.AGENT_ID, c.SOURCE, c.SOURCE_ID, c.CANDIDATE_ID, e.CONCEPT_ID, e.LAYER,
+               ROW_NUMBER() OVER (PARTITION BY c.AGENT_ID, c.SOURCE, c.SOURCE_ID, c.CANDIDATE_ID, e.LAYER
+                                  ORDER BY VECTOR_COSINE_SIMILARITY(c.EMB, e.EMB) DESC) AS RK,
+               VECTOR_COSINE_SIMILARITY(c.EMB, e.EMB)
+        FROM {{fw}}.INTENT_CANDIDATES c
+        JOIN {{fw}}._WORK w ON w.AGENT_ID = c.AGENT_ID AND w.SOURCE = c.SOURCE AND w.SOURCE_ID = c.SOURCE_ID
+        JOIN {{fw}}.CONCEPT_EMB e ON e.AGENT_ID = c.AGENT_ID
+        JOIN {{fw}}.CONCEPTS k ON k.AGENT_ID = e.AGENT_ID AND k.CONCEPT_ID = e.CONCEPT_ID AND k.STATUS <> 'retired'
+        QUALIFY RK <= {k}""").collect()
+
+    rerank_prompt = ("You map each extracted intent of an analytics-agent request to ontology concepts. For every candidate "
+        "choose ZERO OR MORE concepts from ITS OWN options only (a business intent usually maps to one business concept; the "
+        "question as a whole should get exactly one intent_type concept and any capability concepts that apply, e.g. "
+        "unmodeled data, out-of-scope refusal, clarification). Use role=primary for the main business concept of the request, "
+        "secondary otherwise. confidence 0-1 reflects how well the concept definition matches the evidence; omit options that "
+        "do not apply rather than giving them low confidence. Return an empty list when nothing fits (that is a new concept).")
+    session.sql(f"""INSERT INTO {{fw}}.CONCEPT_MAP (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID, CONCEPT_ID, LAYER, ROLE,
+                        EVIDENCE_SPAN, CONFIDENCE, METHOD)
+        WITH opts AS (
+          SELECT r.AGENT_ID, r.SOURCE, r.SOURCE_ID, r.CANDIDATE_ID,
+                 ARRAY_AGG(OBJECT_CONSTRUCT('concept_id', r.CONCEPT_ID, 'layer', r.LAYER, 'name', k.NAME,
+                           'definition', LEFT(k.DESCRIPTION, 300), 'modeled', k.IS_MODELED, 'sim', ROUND(r.SIM, 3))) AS OPTIONS
+          FROM {{fw}}.CANDIDATE_RETRIEVAL r
+          JOIN {{fw}}._WORK w ON w.AGENT_ID = r.AGENT_ID AND w.SOURCE = r.SOURCE AND w.SOURCE_ID = r.SOURCE_ID
+          JOIN {{fw}}.CONCEPTS k ON k.AGENT_ID = r.AGENT_ID AND k.CONCEPT_ID = r.CONCEPT_ID
+          GROUP BY 1,2,3,4),
+        per_src AS (
+          SELECT o.AGENT_ID, o.SOURCE, o.SOURCE_ID,
+                 ARRAY_AGG(OBJECT_CONSTRUCT('candidate_id', o.CANDIDATE_ID, 'intent', c.INTENT_TEXT,
+                           'evidence', c.EVIDENCE_SPAN, 'layer_hint', c.LAYER_HINT, 'options', o.OPTIONS)) AS CANDS
+          FROM opts o JOIN {{fw}}.INTENT_CANDIDATES c USING (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID)
+          GROUP BY 1,2,3),
+        rr AS (
+          SELECT p.*, TRY_PARSE_JSON(AI_COMPLETE('{model}', ? || '\\n\\nQUESTION: ' || w.QUESTION
+                   || COALESCE('\\nAGENT ANSWER (truncated): ' || LEFT(w.ANSWER, 1000), '')
+                   || '\\nCANDIDATES: ' || p.CANDS::STRING, PARSE_JSON(?), PARSE_JSON(?))::STRING) AS R
+          FROM per_src p JOIN {{fw}}._WORK w USING (AGENT_ID, SOURCE, SOURCE_ID)),
+        a AS (
+          SELECT rr.AGENT_ID, rr.SOURCE, rr.SOURCE_ID, f.VALUE:candidate_id::STRING AS CANDIDATE_ID,
+                 f.VALUE:concept_id::STRING AS CONCEPT_ID, f.VALUE:role::STRING AS ROLE,
+                 LEAST(GREATEST(f.VALUE:confidence::FLOAT, 0), 1) AS CONFIDENCE
+          FROM rr, LATERAL FLATTEN(INPUT => rr.R:assignments) f)
+        SELECT a.AGENT_ID, a.SOURCE, a.SOURCE_ID, a.CANDIDATE_ID, a.CONCEPT_ID, r.LAYER, a.ROLE, c.EVIDENCE_SPAN,
+               a.CONFIDENCE, 'embed_topk+llm_rerank'
+        FROM a
+        -- only accept concepts that were actually offered to that candidate
+        JOIN {{fw}}.CANDIDATE_RETRIEVAL r USING (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID, CONCEPT_ID)
+        JOIN {{fw}}.INTENT_CANDIDATES c USING (AGENT_ID, SOURCE, SOURCE_ID, CANDIDATE_ID)
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY a.AGENT_ID, a.SOURCE, a.SOURCE_ID, a.CANDIDATE_ID, a.CONCEPT_ID
+                                   ORDER BY a.CONFIDENCE DESC) = 1""",
+        params=[rerank_prompt, params, json.dumps({"type": "json", "schema": RERANK_SCHEMA})]).collect()
+
+    stats = session.sql("""SELECT (SELECT COUNT(*) FROM {{fw}}.INTENT_CANDIDATES c JOIN {{fw}}._WORK w USING (AGENT_ID, SOURCE, SOURCE_ID)) N_CAND,
+                                  (SELECT COUNT(*) FROM {{fw}}.CONCEPT_MAP m JOIN {{fw}}._WORK w USING (AGENT_ID, SOURCE, SOURCE_ID)) N_MAP,
+                                  (SELECT MAX(TS) FROM {{fw}}._WORK) MAX_TS""").collect()[0]
+    # eval rows carry no timestamp; a batch of only eval rows must not bind a NULL watermark (Snowpark rejects it)
+    max_ts = str(stats["MAX_TS"]) if stats["MAX_TS"] is not None else None
+    ts_expr = "?::TIMESTAMP_LTZ" if max_ts else "NULL"
+    ts_params = [max_ts] if max_ts else []
+    session.sql(f"""MERGE INTO {{fw}}.WATERMARKS t USING (SELECT ? AGENT_ID, 'RESOLVE' STEP) s
+        ON t.AGENT_ID = s.AGENT_ID AND t.STEP = s.STEP
+        WHEN MATCHED THEN UPDATE SET LAST_TS = GREATEST_IGNORE_NULLS(t.LAST_TS, {ts_expr}), LAST_RUN = CURRENT_TIMESTAMP(), ROWS_DONE = ?
+        WHEN NOT MATCHED THEN INSERT (AGENT_ID, STEP, LAST_TS, ROWS_DONE) VALUES (s.AGENT_ID, s.STEP, {ts_expr}, ?)""",
+        params=[AGENT_ID, *ts_params, n_src, *ts_params, n_src]).collect()
+    return {"agent_id": AGENT_ID, "sources": n_src, "candidates": stats["N_CAND"], "concept_rows": stats["N_MAP"],
+            "eval_rows_included": e is not None}
+$$;
+
+-- One row per (source, concept) — the dedup point every downstream count should use (a trace counts once per concept).
+CREATE OR REPLACE VIEW {{fw}}.V_SOURCE_CONCEPTS AS
+SELECT m.AGENT_ID, m.SOURCE, m.SOURCE_ID, m.CONCEPT_ID, ANY_VALUE(m.LAYER) AS LAYER,
+       IFF(BOOLOR_AGG(m.ROLE = 'primary'), 'primary', 'secondary') AS ROLE,
+       MAX(m.CONFIDENCE) AS CONFIDENCE, ARRAY_UNIQUE_AGG(m.EVIDENCE_SPAN) AS EVIDENCE_SPANS, COUNT(*) AS N_CANDIDATES
+FROM {{fw}}.CONCEPT_MAP m
+JOIN {{fw}}.V_SETTINGS s ON s.AGENT_ID = m.AGENT_ID AND s.KEY = 'resolve_min_confidence'
+WHERE m.CONFIDENCE >= s.VALUE::FLOAT
+GROUP BY 1, 2, 3, 4;
+
+-- Per trace: all its concepts (for Trace Explorer).
+CREATE OR REPLACE VIEW {{fw}}.V_TRACE_CONCEPTS AS
+SELECT t.AGENT_ID, t.REQUEST_ID, t.START_TS, t.ALIAS, t.SOURCE AS TRACE_SOURCE, t.QUESTION,
+       ARRAY_AGG(OBJECT_CONSTRUCT('concept_id', c.CONCEPT_ID, 'layer', c.LAYER, 'role', c.ROLE, 'confidence', c.CONFIDENCE))
+         WITHIN GROUP (ORDER BY c.ROLE, c.CONFIDENCE DESC) AS CONCEPTS,
+       COUNT_IF(c.LAYER = 'business') AS N_BUSINESS_CONCEPTS
+FROM {{fw}}.V_TRACES t
+JOIN {{fw}}.V_SOURCE_CONCEPTS c ON c.AGENT_ID = t.AGENT_ID AND c.SOURCE = 'TRACE' AND c.SOURCE_ID = t.REQUEST_ID
+GROUP BY 1, 2, 3, 4, 5, 6;
+
+-- Resolver accuracy vs planted truth ({{fw}}.SIM_RUNS via {{fw}}.V_SIM_TRUTH). Set-level per trace:
+-- recall = planted concepts recovered, precision = resolved concepts (in planted layers) that were planted.
+CREATE OR REPLACE VIEW {{fw}}.V_RESOLVER_ACCURACY AS
+WITH truth AS (
+    SELECT s.AGENT_ID, s.REQUEST_ID, s.SIM_ID, s.PLANTED_FAILURE, f.VALUE::STRING AS CONCEPT_ID
+    FROM {{fw}}.V_SIM_TRUTH s, LATERAL FLATTEN(INPUT => s.PLANTED_CONCEPTS) f
+), planted_layers AS (
+    SELECT DISTINCT t.AGENT_ID, t.REQUEST_ID, k.LAYER FROM truth t
+    JOIN {{fw}}.CONCEPTS k ON k.AGENT_ID = t.AGENT_ID AND k.CONCEPT_ID = t.CONCEPT_ID
+), pred AS (
+    SELECT c.AGENT_ID, c.SOURCE_ID AS REQUEST_ID, c.CONCEPT_ID
+    FROM {{fw}}.V_SOURCE_CONCEPTS c
+    JOIN planted_layers l ON l.AGENT_ID = c.AGENT_ID AND l.REQUEST_ID = c.SOURCE_ID AND l.LAYER = c.LAYER
+    WHERE c.SOURCE = 'TRACE'
+), per_trace AS (
+    SELECT COALESCE(t.AGENT_ID, p.AGENT_ID) AS AGENT_ID, COALESCE(t.REQUEST_ID, p.REQUEST_ID) AS REQUEST_ID,
+           COUNT(t.CONCEPT_ID) AS N_PLANTED, COUNT(p.CONCEPT_ID) AS N_PREDICTED,
+           COUNT_IF(t.CONCEPT_ID IS NOT NULL AND p.CONCEPT_ID IS NOT NULL) AS N_HIT,
+           ARRAY_AGG(DISTINCT t.CONCEPT_ID) AS PLANTED, ARRAY_AGG(DISTINCT p.CONCEPT_ID) AS PREDICTED
+    FROM truth t FULL OUTER JOIN pred p ON p.AGENT_ID = t.AGENT_ID AND p.REQUEST_ID = t.REQUEST_ID AND p.CONCEPT_ID = t.CONCEPT_ID
+    GROUP BY 1, 2
+)
+SELECT p.*, s.SIM_ID, s.PLANTED_FAILURE, s.ALIAS,
+       DIV0NULL(N_HIT, N_PLANTED) AS RECALL, DIV0NULL(N_HIT, N_PREDICTED) AS PRECISION,
+       (N_HIT = N_PLANTED AND N_HIT = N_PREDICTED) AS EXACT_SET_MATCH,
+       EXISTS (SELECT 1 FROM {{fw}}.INTENT_CANDIDATES c WHERE c.AGENT_ID = p.AGENT_ID AND c.SOURCE = 'TRACE'
+               AND c.SOURCE_ID = p.REQUEST_ID) AS IS_RESOLVED
+FROM per_trace p
+JOIN {{fw}}.V_SIM_TRUTH s ON s.AGENT_ID = p.AGENT_ID AND s.REQUEST_ID = p.REQUEST_ID;
+
+CREATE OR REPLACE VIEW {{fw}}.V_RESOLVER_ACCURACY_SUMMARY AS
+SELECT AGENT_ID, COALESCE(PLANTED_FAILURE, 'NONE') AS PLANTED_FAILURE, COUNT(*) AS N_TRACES,
+       AVG(RECALL) AS MEAN_RECALL, AVG(PRECISION) AS MEAN_PRECISION, AVG(IFF(EXACT_SET_MATCH, 1, 0)) AS EXACT_SET_RATE
+FROM {{fw}}.V_RESOLVER_ACCURACY WHERE IS_RESOLVED
+GROUP BY GROUPING SETS ((AGENT_ID), (AGENT_ID, COALESCE(PLANTED_FAILURE, 'NONE')));

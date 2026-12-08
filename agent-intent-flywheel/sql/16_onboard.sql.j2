@@ -1,0 +1,197 @@
+-- Onboarding any Cortex Agent from the app, on an account where only the agent exists.
+--
+-- {{fw}}.SETUP_CHECK(FQN): read-only probes of everything the flywheel needs, each with a fix line.
+-- {{fw}}.ONBOARD_AGENT(FQN, OPTIONS, STEP): runs one onboarding step (the app calls it step by step to show progress;
+--   STEP = NULL runs them all in order). A failed step is recorded and does not stop the next one.
+--   OPTIONS: {"build_eval_set": bool (default true),
+--             "n_generated": int, "trace_scope": "all|eval|eval_set", "eval_table": "DB.SCHEMA.TABLE", "warehouse": "...", "force_draft": bool, "models": {"judge_model": "...", ...}}
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+
+CREATE TABLE IF NOT EXISTS {{fw}}.ONBOARDING (
+    AGENT_ID STRING NOT NULL, STEP STRING NOT NULL, STATUS STRING, DETAIL VARIANT,
+    STARTED_AT TIMESTAMP_LTZ, FINISHED_AT TIMESTAMP_LTZ, PRIMARY KEY (AGENT_ID, STEP)
+);
+
+CREATE OR REPLACE PROCEDURE {{fw}}.SETUP_CHECK(FQN STRING DEFAULT NULL)
+RETURNS VARIANT LANGUAGE PYTHON RUNTIME_VERSION = '3.11' PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run' EXECUTE AS CALLER
+AS
+$$
+import json, re
+
+def run(session, fqn):
+    session.sql("USE DATABASE {{db}}").collect()
+    checks = []
+
+    def check(key, label, fn, fix):
+        try:
+            ok, detail = fn()
+        except Exception as e:  # noqa: BLE001
+            ok, detail = False, str(e).splitlines()[0][:240]
+        checks.append({"key": key, "label": label, "ok": bool(ok), "detail": detail, "fix": None if ok else fix})
+        return ok
+
+    def one(sql, params=None):
+        r = session.sql(sql, params=params).collect()
+        return r[0] if r else None
+
+    def setting(key, default):
+        r = one("SELECT VALUE FROM {{fw}}.SETTINGS WHERE AGENT_ID = '*' AND KEY = ?", [key])
+        return json.loads(r[0]) if r and r[0] is not None else default
+
+    check("warehouse", "Warehouse", lambda: (True, one("SELECT CURRENT_WAREHOUSE()")[0]),
+          "Set `warehouse` in config/env.yaml to a warehouse this role can use.")
+    for key in ("judge_model", "draft_model"):
+        m = setting(key, "claude-sonnet-4-6")
+        check(key, f"Model {m} ({key.replace('_model', '')})",
+              lambda m=m: (True, (one("SELECT AI_COMPLETE(?, 'Reply with the single word ok.', {'max_tokens': 5}) R", [m])[0] or "")[:20]),
+              f"{m} is not available to this role/region: enable cross-region inference "
+              f"(ALTER ACCOUNT SET CORTEX_ENABLED_CROSS_REGION = 'ANY_REGION') or set {key} in {{fw}}.SETTINGS to a model you have.")
+    em = setting("embed_model", "snowflake-arctic-embed-l-v2.0")
+    # AI_EMBED takes the model as a literal, not a bind (same as bootstrap)
+    check("embed_model", f"Embeddings ({em})", lambda: (True, "ok" if re.match(r"^[A-Za-z0-9_.\-]+$", em) and one(f"SELECT AI_EMBED('{em}', 'ok') E") else "bad model name"),
+          f"Grant SNOWFLAKE.CORTEX_USER to this role, or set embed_model to an AI_EMBED model available here.")
+    if fqn:
+        parts = fqn.upper().split(".")
+        if len(parts) != 3 or not all(re.match(r"^[A-Z0-9_$]+$", p) for p in parts):
+            checks.append({"key": "agent", "label": "Agent name", "ok": False, "detail": fqn, "fix": "Use DATABASE.SCHEMA.AGENT_NAME."})
+            return {"agent": fqn, "checks": checks, "ok": False}
+        sc = json.loads(one("SELECT {{fw}}.SCOPE()")[0] or "{}")
+        where = ".".join(p for p in (sc.get("db") or "{{db}}", sc.get("schema")) if p)
+        if not check("scope", "Agent inside this install", lambda: (bool(one("SELECT {{fw}}.IN_SCOPE(?)", [fqn])[0]), f"scope {where}"),
+                     f"agent {fqn} is outside this install (scope {where}): deploy a flywheel in the agent's database "
+                     f"(python3 scripts/deploy.py --agent {fqn})."):
+            return {"agent": fqn, "checks": checks, "ok": False}
+        d = {}
+        def agent():
+            nonlocal d
+            d = session.sql(f"DESCRIBE AGENT {fqn}").collect()[0].as_dict()
+            al = json.loads(d.get("aliases") or "{}")
+            return True, f"default {d.get('default_version_name')}; aliases {', '.join(a for a in al if a not in ('DEFAULT', 'FIRST', 'LAST')) or 'none'}"
+        if check("agent", "Agent reachable", agent, "Grant USAGE on the agent (and its database and schema) to this role."):
+            vs = session.sql(f"SHOW VERSIONS IN AGENT {fqn}").collect()
+            spec = next((json.loads(v["agent_spec"] or "{}") for v in vs if str(v["is_default"]).lower() == "true"), None) \
+                or (json.loads(vs[-1]["agent_spec"] or "{}") if vs else {})
+            svs = sorted({(r or {}).get("semantic_view") for r in (spec.get("tool_resources") or {}).values() if (r or {}).get("semantic_view")})
+            for sv in svs:
+                check(f"sv:{sv}", f"Semantic view {sv}", lambda sv=sv: (True, f"{len(session.sql(f'DESCRIBE SEMANTIC VIEW {sv}').collect())} properties"),
+                      f"Grant SELECT/REFERENCES on {sv} (and USAGE on its schema) to this role.")
+            if not svs:
+                checks.append({"key": "sv", "label": "Semantic views", "ok": True, "detail": "the agent uses no semantic view tool", "fix": None})
+            db, sch, name = parts
+            # names are plain identifiers (checked above); GET_AI_OBSERVABILITY_EVENTS only returns events of agents the
+            # role has MONITOR on, so this is also the observability grant check
+            ev_src = f"TABLE(SNOWFLAKE.LOCAL.GET_AI_OBSERVABILITY_EVENTS('{db}', '{sch}', '{name}', 'CORTEX AGENT'))"
+            n = [0, None]
+            def traces():
+                nonlocal n
+                n = one(f"SELECT COUNT(*), MAX(TIMESTAMP) FROM {ev_src}")
+                return True, f"{n[0]} observability events" + (f", latest {n[1]}" if n[1] else "")
+            if not check("observability", "AI observability events readable", traces,
+                         "Grant MONITOR on the agent, the application role SNOWFLAKE.AI_OBSERVABILITY_READER, and READ UNREDACTED "
+                         "AI OBSERVABILITY EVENTS TABLE ON ACCOUNT (questions and answers) to this role (scripts/setup_account.sql)."):
+                return {"agent": fqn, "checks": checks, "ok": False}
+            checks.append({"key": "traces", "label": "Traces for this agent", "ok": True, "detail": f"{n[0]} observability events",
+                           "fix": None if n[0] else "No traces yet: that is fine. Simulate sends questions to the agent; their traces appear "
+                                                    "1-2 minutes later. If they never do, agent observability is not being recorded."})
+            ev = one(f"""SELECT COUNT(DISTINCT RECORD_ATTRIBUTES:"snow.ai.observability.run.name"::STRING) FROM {ev_src}
+                         WHERE RECORD_ATTRIBUTES:"snow.ai.observability.run.name" IS NOT NULL""")
+            checks.append({"key": "evals", "label": "Existing Cortex evaluation runs", "ok": True,
+                           "detail": f"{ev[0] if ev else 0} found (linked during onboarding)", "fix": None})
+    return {"agent": fqn, "checks": checks, "ok": all(c["ok"] for c in checks)}
+$$;
+
+CREATE OR REPLACE PROCEDURE {{fw}}.ONBOARD_AGENT(FQN STRING, OPTIONS VARIANT DEFAULT NULL, STEP STRING DEFAULT NULL)
+RETURNS VARIANT LANGUAGE PYTHON RUNTIME_VERSION = '3.11' PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run' EXECUTE AS CALLER
+AS
+$$
+import json, re
+
+STEPS = ["bootstrap", "settings", "judges", "loop_task", "link_runs", "eval_set", "first_loop"]
+
+def as_obj(v):
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except ValueError:
+            return v
+    return v
+
+def call(session, sql, params=None):
+    r = session.sql(sql, params=params).collect()
+    return as_obj(r[0][0]) if r else None
+
+def run(session, fqn, options, step):
+    session.sql("USE DATABASE {{db}}").collect()
+    a = (fqn or "").strip().upper()
+    if not re.match(r"^[A-Z0-9_$]+\.[A-Z0-9_$]+\.[A-Z0-9_$]+$", a):
+        return {"ok": False, "error": "agent must be DATABASE.SCHEMA.AGENT_NAME"}
+    if not call(session, "SELECT {{fw}}.IN_SCOPE(?)", [a]):
+        sc = as_obj(call(session, "SELECT {{fw}}.SCOPE()")) or {}
+        raise ValueError(f"agent {a} is outside this install (scope {'.'.join(p for p in (sc.get('db') or '{{db}}', sc.get('schema')) if p)})")
+    o = as_obj(options) or {}
+    todo = [step] if step else STEPS
+    if step and step not in STEPS:
+        return {"ok": False, "error": f"unknown step {step}; steps: {STEPS}"}
+    out = {}
+
+    def setv(key, value, note):
+        session.sql("""MERGE INTO {{fw}}.SETTINGS t USING (SELECT ? A, ? K) s ON t.AGENT_ID = s.A AND t.KEY = s.K
+            WHEN MATCHED THEN UPDATE SET VALUE = PARSE_JSON(?)
+            WHEN NOT MATCHED THEN INSERT (AGENT_ID, KEY, VALUE, NOTE) VALUES (s.A, s.K, PARSE_JSON(?), ?)""",
+            params=[a, key, json.dumps(value), json.dumps(value), note]).collect()
+
+    def has_eval_set():
+        return call(session, "SELECT COUNT(*) FROM {{fw}}.DATASET_VERSIONS WHERE AGENT_ID = ?", [a]) > 0
+
+    for s in todo:
+        session.sql("""MERGE INTO {{fw}}.ONBOARDING t USING (SELECT ? A, ? S) x ON t.AGENT_ID = x.A AND t.STEP = x.S
+            WHEN MATCHED THEN UPDATE SET STATUS = 'RUNNING', DETAIL = NULL, STARTED_AT = CURRENT_TIMESTAMP(), FINISHED_AT = NULL
+            WHEN NOT MATCHED THEN INSERT (AGENT_ID, STEP, STATUS, STARTED_AT) VALUES (x.A, x.S, 'RUNNING', CURRENT_TIMESTAMP())""",
+            params=[a, s]).collect()
+        try:
+            if s == "bootstrap":
+                d = call(session, "CALL {{fw}}.BOOTSTRAP_AGENT(?, ?)", [a, bool(o.get("force_draft"))])
+            elif s == "settings":
+                for k, v in (o.get("models") or {}).items():
+                    if k in ("judge_model", "draft_model", "extract_model", "embed_model") and v:
+                        setv(k, v, f"{k} chosen at onboarding")
+                if o.get("eval_table"):   # an existing eval table (INPUT_QUERY, GROUND_TRUTH) becomes eval set v1
+                    if not re.fullmatch(r"[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+", o["eval_table"]):
+                        raise ValueError("eval_table must be DB.SCHEMA.TABLE")
+                    setv("eval_set_source", o["eval_table"].upper(), "Eval table chosen at onboarding (eval set v1)")
+                if o.get("trace_scope") in ("all", "eval", "eval_set"):
+                    setv("trace_scope", o["trace_scope"], "Trace scope chosen at onboarding")
+                pa = call(session, "SELECT PROD_ALIAS FROM {{fw}}.AGENTS WHERE AGENT_ID = ?", [a])
+                if pa:
+                    setv("traffic_split", {pa: 1}, "Simulator: all traffic to production until variants exist")
+                d = {"prod_alias": pa}
+            elif s == "judges":
+                d = call(session, "CALL {{fw}}.SEED_JUDGES(?)", [a])
+            elif s == "loop_task":
+                d = call(session, "CALL {{fw}}.CREATE_LOOP_TASK(?, ?)", [a, o.get("warehouse") or "{{wh}}"])
+            elif s == "link_runs":
+                d = call(session, "CALL {{fw}}.LINK_RUNS(?)", [a])
+            elif s == "eval_set":
+                if has_eval_set():
+                    d = {"skipped": "the agent already has an eval set"}
+                elif o.get("build_eval_set", True) is False:
+                    d = {"skipped": "not requested; build one on Configure Evaluation"}
+                else:
+                    n = o.get("n_generated")   # a None bind arrives as the string 'None'; omit it to use the default
+                    if n is None and o.get("eval_table"):
+                        n = 0                    # the customer's own table is the eval set: generate nothing extra
+                    d = call(session, "CALL {{fw}}.SEED_V1(?, ?)", [a, int(n)]) if n is not None else call(session, "CALL {{fw}}.SEED_V1(?)", [a])
+            elif s == "first_loop":
+                n = call(session, "SELECT COUNT(*) FROM {{fw}}.V_TRACES WHERE AGENT_ID = ?", [a])
+                d = call(session, "CALL {{fw}}.RUN_LOOP(?, NULL)", [a]) if n else {"skipped": "no traces yet (Simulate sends some)"}
+            st = "SKIPPED" if isinstance(d, dict) and isinstance(d.get("skipped"), str) else "DONE"
+        except Exception as e:  # noqa: BLE001
+            d, st = {"error": str(e).splitlines()[0][:600]}, "FAILED"
+        session.sql("""UPDATE {{fw}}.ONBOARDING SET STATUS = ?, DETAIL = PARSE_JSON(?), FINISHED_AT = CURRENT_TIMESTAMP()
+                       WHERE AGENT_ID = ? AND STEP = ?""", params=[st, json.dumps(d, default=str)[:60000], a, s]).collect()
+        out[s] = {"status": st, "detail": d}
+    return {"ok": all(v["status"] != "FAILED" for v in out.values()), "agent_id": a, "steps": out}
+$$;

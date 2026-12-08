@@ -1,0 +1,13 @@
+# Agent Flywheel: Python dependencies for the app (app/server.py) and the deploy scripts (scripts/).
+# Tested with Python 3.13 and the versions below; Python 3.11+ is required.
+#   pip install -r requirements.txt
+fastapi>=0.115
+uvicorn>=0.30
+pydantic>=2.7
+snowflake-connector-python>=3.12   # also runs the deploy scripts (no Snowflake CLI needed)
+jinja2>=3.1
+pyyaml>=6.0
+requests>=2.31
+# Optional: only for FLYWHEEL_COCO_BACKEND=cli (Cortex Code through the local `cortex` CLI). The default backend runs
+# Cortex Code inside Snowflake (SNOWFLAKE.CORTEX.AGENT_RUN) and needs nothing extra.
+#   pip install snowflake-cortex-agent-sdk

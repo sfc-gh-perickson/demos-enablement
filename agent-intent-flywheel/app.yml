@@ -1,0 +1,54 @@
+# Snowflake App Runtime manifest (app.yml v2) for the Agent Flywheel UI + API.
+# Deploy:  snow app validate && snow app deploy        (Snowflake CLI 3.30.0+; serverless Python must be enabled:
+#          snow app setup --capabilities --format json  ->  "serverless": true and "python-serverless": true)
+# The flywheel's objects (one schema in the agents' database) are created once beforehand with:
+#   python3 scripts/deploy.py --db <DB> --no-agent      then: python3 scripts/deploy.py --db <DB> --emit-app-yml
+# One app per install: name is <DB>_FLYWHEEL (plus _<SCHEMA> for a non-default flywheel schema).
+# In the app the service identity (owner's rights) connects with its session token; Cortex Code runs in Snowflake.
+version: 2
+
+name: MY_DB_FLYWHEEL
+database: MY_DB                    # the install database, where the agents live (same as FLYWHEEL_DB below)
+schema: FLYWHEEL                   # the flywheel schema (same as FLYWHEEL_SCHEMA below)
+query_warehouse: FLYWHEEL_WH
+runtime: python
+compute_resource: SERVERLESS
+# build_eai: PYPI_NPM_EAI          # if the account has no default build EAI: one that reaches pypi.org,
+                                   # files.pythonhosted.org and registry.npmjs.org
+
+label: Agent Flywheel
+description: Evaluate and improve Cortex Agents from their traces and evaluations
+
+environment_variables:
+  - name: FLYWHEEL_DB
+    value: MY_DB
+  - name: FLYWHEEL_SCHEMA
+    value: FLYWHEEL
+  - name: FLYWHEEL_WAREHOUSE
+    value: FLYWHEEL_WH
+
+ignore:
+  - .env*
+  - connections.toml
+  - .venv
+  - .python_packages
+  - node_modules
+  - dist
+  - output
+  - __pycache__
+  - .git
+  - .cortex
+  - env.yaml
+  - env.*.yaml
+  - setup_account.*.sql
+
+install:
+  commands:
+    - ["npm", "--prefix", "app/web", "ci", "--include=dev"]
+    - ["pip", "install", "--target", ".python_packages", "-r", "requirements.txt"]
+build:
+  commands:
+    - ["npm", "--prefix", "app/web", "run", "build"]
+    - ["rm", "-rf", "app/web/node_modules"]
+run:
+  command: ['P="$(pwd)"; PYTHONPATH="${P%/}/.python_packages" exec python app/server.py']

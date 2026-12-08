@@ -1,0 +1,208 @@
+-- 12 Suggested eval questions per concept.
+-- Picks concepts that production uses but the eval set under-covers ({{fw}}.COVERAGE UNCOVERED / UNDER) or where production
+-- traces score low, writes one new eval question per concept from real traces, and drafts literal ground truth with
+-- {{fw}}.DRAFT_ROW. Suggestions are NOT gated on a frozen judge (unlike {{fw}}.QUEUE); they are labeled "suggested".
+-- Accepting one adds it to {{fw}}.QUESTIONS (ORIGIN = 'SUGGESTED') and publishes a new dataset version.
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+
+MERGE INTO {{fw}}.SETTINGS t USING (
+    SELECT AGENT_ID, KEY, PARSE_JSON(VALUE_JSON) AS VALUE, NOTE FROM VALUES
+      ('*', 'suggest_max_concepts', '3', 'Concepts per SUGGEST_QUESTIONS call'),
+      ('*', 'suggest_traces_per_concept', '3', 'Production traces shown to the question writer per concept')
+    AS v(AGENT_ID, KEY, VALUE_JSON, NOTE)
+) s ON t.AGENT_ID = s.AGENT_ID AND t.KEY = s.KEY
+WHEN NOT MATCHED THEN INSERT (AGENT_ID, KEY, VALUE, NOTE) VALUES (s.AGENT_ID, s.KEY, s.VALUE, s.NOTE);
+
+CREATE TABLE IF NOT EXISTS {{fw}}.SUGGESTED_QUESTIONS (
+    AGENT_ID        STRING NOT NULL,
+    SUGGESTION_ID   STRING NOT NULL,
+    CONCEPT_ID      STRING NOT NULL,
+    REASON          STRING,                 -- UNCOVERED | UNDER | LOW_SCORE
+    REASON_DETAIL   VARIANT,                -- coverage + score numbers at suggestion time
+    SOURCE_REQUESTS ARRAY,                  -- production traces the question was written from
+    QUESTION        STRING,
+    DRAFT           VARIANT,                -- {{fw}}.DRAFT_ROW output (sql, rows, ground_truth, asof_date)
+    STATUS          STRING DEFAULT 'suggested', -- suggested | approved (reviewed, waits for the next eval set) | accepted | dismissed | failed
+    QUESTION_ID     STRING,
+    DATASET_VERSION NUMBER,
+    CREATED_AT      TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    REVIEWED_AT     TIMESTAMP_LTZ,
+    PRIMARY KEY (AGENT_ID, SUGGESTION_ID)
+);
+
+ALTER TABLE {{fw}}.SUGGESTED_QUESTIONS ADD COLUMN IF NOT EXISTS PERSONA_ID STRING;   -- written for this persona (Personas page cell)
+DROP PROCEDURE IF EXISTS {{fw}}.SUGGEST_QUESTIONS(STRING, NUMBER, STRING);
+-- PERSONA_ID (optional): only that persona's production questions are used and the question is written in their voice.
+-- DRAFT_ANSWERS = FALSE: write the questions only (the app then drafts each expected answer with Cortex Code).
+DROP PROCEDURE IF EXISTS {{fw}}.SUGGEST_QUESTIONS(STRING, NUMBER, STRING, STRING);
+CREATE OR REPLACE PROCEDURE {{fw}}.SUGGEST_QUESTIONS(AGENT_ID STRING, MAX_CONCEPTS NUMBER DEFAULT NULL, CONCEPT_ID STRING DEFAULT NULL,
+                                                 PERSONA_ID STRING DEFAULT NULL, DRAFT_ANSWERS BOOLEAN DEFAULT TRUE)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json, uuid
+
+Q_SCHEMA = {"type": "object", "properties": {"question": {"type": "string"}, "why": {"type": "string"}},
+            "required": ["question", "why"]}
+
+def setting(session, agent_id, key, default=None):
+    r = session.sql("SELECT VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ? AND KEY = ?", params=[agent_id, key]).collect()
+    v = json.loads(r[0][0]) if r and r[0][0] is not None else None
+    return default if v is None else v
+
+def as_obj(v):
+    return json.loads(v) if isinstance(v, str) else v
+
+def run(session, agent_id, max_concepts, concept_id, persona_id=None, draft_answers=True):
+    session.sql("USE DATABASE {{db}}").collect()
+    model = setting(session, agent_id, "draft_model", "claude-sonnet-4-6")
+    n = int(max_concepts or setting(session, agent_id, "suggest_max_concepts", 3))
+    k = int(setting(session, agent_id, "suggest_traces_per_concept", 3))
+    low = float(setting(session, agent_id, "low_band_threshold", 0.5))
+    # candidate concepts: production traffic, weak eval coverage or weak production scores; skip ones with an open suggestion
+    if concept_id:
+        pick, pick_params = "AND c.CONCEPT_ID = ?", [concept_id]
+    else:
+        # untested business concepts (no or few eval questions, with or without traffic: in eval-only mode every
+        # concept with traffic is an eval question) and concepts that score low
+        pick, pick_params = ("AND (c.COVERAGE_STATUS IN ('UNCOVERED', 'UNDER') OR c.PROD_RF < ? "
+                             "OR (k.LAYER = 'business' AND COALESCE(c.EVAL_ROWS, 0) = 0))"), [low]
+    cands = session.sql(f"""
+        SELECT k.CONCEPT_ID, k.NAME AS CONCEPT_NAME, k.LAYER, c.COVERAGE_STATUS, COALESCE(c.PROD_TRACES, 0) AS PROD_TRACES,
+               COALESCE(c.EVAL_ROWS, 0) AS EVAL_ROWS, c.PROD_RF, c.EVAL_CORRECTNESS, k.DESCRIPTION,
+               CASE WHEN c.COVERAGE_STATUS IN ('UNCOVERED', 'UNDER') THEN c.COVERAGE_STATUS
+                    WHEN COALESCE(c.EVAL_ROWS, 0) = 0 THEN 'UNTESTED' ELSE 'LOW_SCORE' END AS REASON
+        FROM {{fw}}.CONCEPTS k
+        LEFT JOIN {{fw}}.COVERAGE c ON c.AGENT_ID = k.AGENT_ID AND c.CONCEPT_ID = k.CONCEPT_ID
+        WHERE k.AGENT_ID = ? AND k.STATUS NOT IN ('retired', 'rejected', 'proposed') AND k.LAYER IN ('business', 'intent_type')
+          AND (COALESCE(c.PROD_TRACES, 0) > 0 OR k.LAYER = 'business') {pick}
+          AND NOT EXISTS (SELECT 1 FROM {{fw}}.SUGGESTED_QUESTIONS s WHERE s.AGENT_ID = k.AGENT_ID
+                          AND s.CONCEPT_ID = k.CONCEPT_ID AND s.STATUS = 'suggested'
+                          AND COALESCE(NULLIF(s.PERSONA_ID, 'None'), '') = ?)
+        ORDER BY IFF(k.LAYER = 'business', 0, 1), IFF(c.COVERAGE_STATUS = 'UNCOVERED', 0, IFF(c.COVERAGE_STATUS = 'UNDER', 1,
+                 IFF(COALESCE(c.EVAL_ROWS, 0) = 0, 2, 3))), c.PROD_RF NULLS FIRST, c.PROD_TRACES DESC NULLS LAST
+        LIMIT {n}""", params=[agent_id] + pick_params + [persona_id or ""]).collect()
+    persona = None
+    if persona_id:
+        pr = session.sql("SELECT NAME, DESCRIPTION, VOCABULARY, EXAMPLE_QUESTIONS, SUCCESS_SIGNAL FROM {{fw}}.PERSONAS WHERE AGENT_ID = ? AND PERSONA_ID = ?",
+                         params=[agent_id, persona_id]).collect()
+        persona = pr[0].as_dict() if pr else None
+    # only filter by persona when one is given: a None bind arrives as the string 'None', so "? IS NULL" is never true
+    persona_filter = ("AND EXISTS (SELECT 1 FROM {{fw}}.TRACE_PERSONA p WHERE p.AGENT_ID = tc.AGENT_ID "
+                      "AND p.REQUEST_ID = tc.REQUEST_ID AND p.PERSONA_ID = ?)") if persona_id else ""
+    out = []
+    for c in cands:
+        traces = session.sql(f"""
+            SELECT t.REQUEST_ID, t.QUESTION, LEFT(t.ANSWER, 1200) AS ANSWER, MIN(tc.RF_MIN) AS RF_MIN
+            FROM {{fw}}.TRACE_CONCEPT tc
+            JOIN {{fw}}.V_TRACES t ON t.AGENT_ID = tc.AGENT_ID AND t.REQUEST_ID = tc.REQUEST_ID
+            WHERE tc.AGENT_ID = ? AND tc.CONCEPT_ID = ? AND tc.SOURCE = 'PROD' AND t.QUESTION IS NOT NULL {persona_filter}
+            GROUP BY 1, 2, 3
+            ORDER BY RF_MIN NULLS LAST LIMIT {k}""", params=[agent_id, c["CONCEPT_ID"]] + ([persona_id] if persona_id else [])).collect()
+        # no traffic for it (e.g. an untested concept in eval-only mode): write the question from the definition alone
+        existing = [r[0] for r in session.sql("""
+            SELECT DISTINCT q.QUESTION_TEXT FROM {{fw}}.QUESTIONS q
+            JOIN {{fw}}.CONCEPT_MAP m ON m.AGENT_ID = q.AGENT_ID AND m.SOURCE = 'EVAL_ROW'
+             AND SPLIT_PART(m.SOURCE_ID, ':', -1) = q.QUESTION_ID
+            WHERE q.AGENT_ID = ? AND m.CONCEPT_ID = ? LIMIT 10""", params=[agent_id, c["CONCEPT_ID"]]).collect()]
+        examples = "\n".join(f"- Q: {t['QUESTION']}\n  Agent answered: {(t['ANSWER'] or '')[:400]}" for t in traces) \
+            or "(none: no traffic for this concept yet; write a realistic question from the definition)"
+        prompt = f"""You write ONE new evaluation question for a data agent. It must test the concept below the way real
+users ask about it. Generalize from the production questions (keep their vocabulary and phrasing style), but do not copy one
+verbatim. Prefer the phrasing the agent seems to get wrong. Keep it answerable from the agent's data.
+Rules for the question:
+- Exactly one time window, stated once with explicit absolute dates (e.g. "from 2026-07-01 to 2026-09-30"). Do not also add a
+  relative phrase or a parenthetical that redefines it ("last quarter = ..."), and never let two windows disagree.
+- Ask for a total, count, rate, ranking or short breakdown (at most ~10 groups) - an answer a single aggregate query returns -
+  not a list of every record.
+- One question, one sentence, no preamble.
+Concept: {c['CONCEPT_NAME']} ({c['CONCEPT_ID']}, layer {c['LAYER']}): {c['DESCRIPTION']}
+Production questions mapped to this concept:
+{examples}
+Existing eval questions for this concept (do not duplicate): {json.dumps(existing) if existing else 'none'}"""
+        if persona:
+            prompt += (f"\nWrite it the way this user would ask: {persona['NAME']}: {persona.get('DESCRIPTION') or ''}"
+                       f" Their words: {', '.join((as_obj(persona.get('VOCABULARY')) or [])[:10])}."
+                       + (f" What a right answer means to them: {persona['SUCCESS_SIGNAL']}." if persona.get("SUCCESS_SIGNAL") else "")
+                       + (f" Questions they have asked (match the style, not the topic): {' | '.join((as_obj(persona.get('EXAMPLE_QUESTIONS')) or [])[:5])}."
+                          if as_obj(persona.get("EXAMPLE_QUESTIONS")) else ""))
+        fmt = json.dumps({"type": "json", "schema": Q_SCHEMA})
+        qd = {"question": None}
+        try:
+            qd = json.loads(session.sql("SELECT AI_COMPLETE(model => ?, prompt => ?, response_format => PARSE_JSON(?))::STRING",
+                                        params=[model, prompt, fmt]).collect()[0][0])
+            draft = (as_obj(session.call("{{fw}}.DRAFT_ROW", agent_id, qd["question"], examples)) if draft_answers
+                     else {"ok": False, "pending": True, "question": qd["question"]})
+        except Exception as e:  # noqa: BLE001
+            draft = {"ok": False, "error": str(e)[:500]}
+        sid = str(uuid.uuid4())
+        detail = {"coverage_status": c["COVERAGE_STATUS"], "prod_traces": c["PROD_TRACES"], "eval_rows": c["EVAL_ROWS"],
+                  "prod_rf": c["PROD_RF"], "eval_correctness": c["EVAL_CORRECTNESS"], "why": qd.get("why")}
+        session.sql("""INSERT INTO {{fw}}.SUGGESTED_QUESTIONS (AGENT_ID, SUGGESTION_ID, CONCEPT_ID, REASON, REASON_DETAIL,
+                         SOURCE_REQUESTS, QUESTION, DRAFT, STATUS, PERSONA_ID)
+                       SELECT ?, ?, ?, ?, PARSE_JSON(?), PARSE_JSON(?), ?, PARSE_JSON(?), ?, NULLIF(?, '')""",
+                    params=[agent_id, sid, c["CONCEPT_ID"], c["REASON"], json.dumps(detail, default=str),
+                            json.dumps([t["REQUEST_ID"] for t in traces]),
+                            (draft or {}).get("question") or qd.get("question"), json.dumps(draft, default=str),
+                            "suggested" if (draft or {}).get("ok") or (draft or {}).get("pending") else "failed", persona_id or ""]).collect()
+        out.append({"suggestion_id": sid, "concept_id": c["CONCEPT_ID"], "question": qd.get("question"),
+                    "examples": examples, "ok": bool((draft or {}).get("ok"))})
+    return {"ok": True, "suggested": out, "n": len(out)}
+$$;
+
+-- Accept: suggestions become active {{fw}}.QUESTIONS (ORIGIN = SUGGESTED) and one new dataset version is published.
+CREATE OR REPLACE PROCEDURE {{fw}}.ACCEPT_SUGGESTIONS(AGENT_ID STRING, SUGGESTION_IDS ARRAY, NOTE STRING DEFAULT NULL)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json
+
+def as_obj(v):
+    return json.loads(v) if isinstance(v, str) else v
+
+def run(session, agent_id, suggestion_ids, note):
+    session.sql("USE DATABASE {{db}}").collect()
+    rows = session.sql("""SELECT SUGGESTION_ID, CONCEPT_ID, SOURCE_REQUESTS, DRAFT FROM {{fw}}.SUGGESTED_QUESTIONS
+                          WHERE AGENT_ID = ? AND STATUS IN ('suggested', 'approved')
+                            AND SUGGESTION_ID IN (SELECT VALUE::STRING FROM TABLE(FLATTEN(PARSE_JSON(?))))""",
+                       params=[agent_id, json.dumps(list(suggestion_ids or []))]).collect()
+    qids = []
+    for r in rows:
+        d = as_obj(r["DRAFT"]) or {}
+        if not d.get("ok") or not d.get("ground_truth"):
+            continue
+        qid = "sug_" + r["SUGGESTION_ID"].replace("-", "")[:12]
+        session.sql("""MERGE INTO {{fw}}.QUESTIONS t USING (
+                SELECT ? AS QID, ? AS AID, ? AS QT, PARSE_JSON(?) AS GT, PARSE_JSON(?) AS REF, ARRAY_CONSTRUCT(?) AS HINTS,
+                       TRY_TO_DATE(?) AS ASOF, PARSE_JSON(?) AS EVIDENCE) s
+            ON t.AGENT_ID = s.AID AND t.QUESTION_ID = s.QID
+            WHEN NOT MATCHED THEN INSERT (AGENT_ID, QUESTION_ID, QUESTION_TEXT, GROUND_TRUTH, ORIGIN, SOURCE_REF, CONCEPT_HINTS,
+                                          ASOF_DATE, EVIDENCE, STATUS)
+            VALUES (s.AID, s.QID, s.QT, s.GT, 'SUGGESTED', s.REF, s.HINTS, s.ASOF, s.EVIDENCE, 'active')""",
+            params=[qid, agent_id, d["question"], json.dumps(d["ground_truth"]),
+                    json.dumps({"suggestion_id": r["SUGGESTION_ID"], "request_ids": as_obj(r["SOURCE_REQUESTS"])}),
+                    r["CONCEPT_ID"], d.get("asof_date"), json.dumps({"sql": d.get("sql"), "rows": d.get("rows")}, default=str)]).collect()
+        qids.append((qid, r["SUGGESTION_ID"]))
+    if not qids:
+        return {"ok": False, "error": "no accepted suggestion has a usable draft"}
+    pub = as_obj(session.call("{{fw}}.PUBLISH_VERSION", agent_id, [q for q, _ in qids],
+                              note or f"accepted {len(qids)} suggested question(s)", True))
+    if not pub.get("ok"):
+        return {"ok": False, "error": pub.get("error"), "questions": [q for q, _ in qids]}
+    for qid, sid in qids:
+        session.sql("""UPDATE {{fw}}.SUGGESTED_QUESTIONS SET STATUS = 'accepted', QUESTION_ID = ?, DATASET_VERSION = ?,
+                       REVIEWED_AT = CURRENT_TIMESTAMP() WHERE AGENT_ID = ? AND SUGGESTION_ID = ?""",
+                    params=[qid, pub["dataset_version"], agent_id, sid]).collect()
+    return {"ok": True, "accepted": [q for q, _ in qids], **pub}
+$$;

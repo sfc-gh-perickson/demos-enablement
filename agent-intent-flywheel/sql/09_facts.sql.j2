@@ -1,0 +1,318 @@
+-- 09 Facts: Dynamic Tables, many-to-many safe.
+-- Dynamic Tables refresh as their owner role, which cannot read SNOWFLAKE.LOCAL.AI_OBSERVABILITY_EVENTS. So the loop
+-- maintains {{fw}}.TRACE_BASE (trace ids + derived values only: alias, persona, latency, tokens, flags, billed credits;
+-- no question/answer text), and every Dynamic Table builds on TRACE_BASE + derived tables.
+-- Many-to-many rule: metrics are computed per TRACE first, then joined to (trace, concept) pairs, so a trace counts
+-- exactly once per concept and per-concept sums are never added up across concepts.
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+
+CREATE TABLE IF NOT EXISTS {{fw}}.TRACE_BASE (
+    AGENT_ID          STRING NOT NULL,
+    REQUEST_ID        STRING NOT NULL,
+    SOURCE            STRING,              -- PROD | EVAL
+    RUN_NAME          STRING,
+    ALIAS             STRING,
+    VERSION_NAME      STRING,
+    START_TS          TIMESTAMP_LTZ,
+    DAY               DATE,
+    PERSONA_ID        STRING,              -- simulator persona ({{fw}}.V_SIM_TRUTH) when known
+    DURATION_MS       NUMBER,
+    TOTAL_TOKENS      NUMBER,
+    N_SQL_ERRORS      NUMBER,
+    IS_REPHRASED      BOOLEAN,
+    FEEDBACK_POSITIVE BOOLEAN,             -- NULL = no feedback
+    BILLING_REQUEST_ID STRING,             -- agent request id used by CORTEX_AGENT_USAGE_HISTORY
+    CREDITS           FLOAT,               -- NULL until billed (ACCOUNT_USAGE lags)
+    REFRESHED_AT      TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, REQUEST_ID)
+);
+
+-- Incremental: traces newer than the watermark minus a 2-day lookback (late feedback / rephrases), plus any trace still
+-- missing credits within 14 days (billing lag).
+CREATE OR REPLACE PROCEDURE {{fw}}.REFRESH_BASE(AGENT_ID STRING, FULL_REBUILD BOOLEAN DEFAULT FALSE)
+RETURNS VARIANT
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    since TIMESTAMP_LTZ;
+    merged NUMBER;
+    billed NUMBER;
+BEGIN
+    USE DATABASE {{db}};
+    SELECT IFF(:FULL_REBUILD, '1970-01-01'::TIMESTAMP_LTZ,
+               COALESCE(DATEADD(day, -2, MAX(LAST_TS)), '1970-01-01'::TIMESTAMP_LTZ)) INTO :since
+      FROM {{fw}}.WATERMARKS WHERE AGENT_ID = :AGENT_ID AND STEP = 'facts_base';
+
+    MERGE INTO {{fw}}.TRACE_BASE t USING (
+        WITH tr AS (SELECT * FROM {{fw}}.V_TRACES WHERE AGENT_ID = :AGENT_ID AND START_TS >= :since),
+        rp AS (
+            SELECT r.REQUEST_ID FROM {{fw}}.V_REPHRASES r
+            JOIN {{fw}}.V_SETTINGS w ON w.AGENT_ID = r.AGENT_ID AND w.KEY = 'rephrase_window_sec'
+            JOIN {{fw}}.V_SETTINGS m ON m.AGENT_ID = r.AGENT_ID AND m.KEY = 'rephrase_similarity'
+            WHERE r.AGENT_ID = :AGENT_ID AND r.GAP_SEC <= w.VALUE::NUMBER AND r.SIMILARITY >= m.VALUE::NUMBER
+            GROUP BY 1
+        ), fb AS (
+            SELECT REQUEST_ID, MAX_BY(POSITIVE, TS) AS POSITIVE FROM {{fw}}.V_FEEDBACK WHERE AGENT_ID = :AGENT_ID GROUP BY 1
+        ), sim AS (
+            SELECT REQUEST_ID, ANY_VALUE(PERSONA_ID) AS PERSONA_ID FROM {{fw}}.TRACE_PERSONA WHERE AGENT_ID = :AGENT_ID GROUP BY 1
+        ), bill AS (
+            SELECT REQUEST_ID, MAX(ATTRS:"snow.ai.observability.agent.request_id"::STRING) AS BILLING_REQUEST_ID
+            FROM {{fw}}.V_EVENTS WHERE AGENT_ID = :AGENT_ID AND SPAN_NAME = 'AgentV2RequestResponseInfo' AND START_TIMESTAMP >= :since
+            GROUP BY 1
+        )
+        SELECT tr.REQUEST_ID, tr.SOURCE, tr.RUN_NAME, tr.ALIAS, tr.VERSION_NAME, tr.START_TS, tr.START_TS::DATE AS DAY,
+               sim.PERSONA_ID, tr.DURATION_MS, tr.TOTAL_TOKENS, tr.N_SQL_ERRORS,
+               rp.REQUEST_ID IS NOT NULL AS IS_REPHRASED, fb.POSITIVE, bill.BILLING_REQUEST_ID
+        FROM tr
+        LEFT JOIN rp   ON rp.REQUEST_ID = tr.REQUEST_ID
+        LEFT JOIN fb   ON fb.REQUEST_ID = tr.REQUEST_ID
+        LEFT JOIN sim  ON sim.REQUEST_ID = tr.REQUEST_ID
+        LEFT JOIN bill ON bill.REQUEST_ID = tr.REQUEST_ID
+    ) s ON t.AGENT_ID = :AGENT_ID AND t.REQUEST_ID = s.REQUEST_ID
+    WHEN MATCHED THEN UPDATE SET SOURCE = s.SOURCE, RUN_NAME = s.RUN_NAME, ALIAS = s.ALIAS, VERSION_NAME = s.VERSION_NAME,
+        START_TS = s.START_TS, DAY = s.DAY, PERSONA_ID = COALESCE(s.PERSONA_ID, t.PERSONA_ID), DURATION_MS = s.DURATION_MS,
+        TOTAL_TOKENS = s.TOTAL_TOKENS, N_SQL_ERRORS = s.N_SQL_ERRORS, IS_REPHRASED = s.IS_REPHRASED,
+        FEEDBACK_POSITIVE = s.POSITIVE, BILLING_REQUEST_ID = COALESCE(s.BILLING_REQUEST_ID, t.BILLING_REQUEST_ID),
+        REFRESHED_AT = CURRENT_TIMESTAMP()
+    WHEN NOT MATCHED THEN INSERT (AGENT_ID, REQUEST_ID, SOURCE, RUN_NAME, ALIAS, VERSION_NAME, START_TS, DAY, PERSONA_ID,
+        DURATION_MS, TOTAL_TOKENS, N_SQL_ERRORS, IS_REPHRASED, FEEDBACK_POSITIVE, BILLING_REQUEST_ID)
+        VALUES (:AGENT_ID, s.REQUEST_ID, s.SOURCE, s.RUN_NAME, s.ALIAS, s.VERSION_NAME, s.START_TS, s.DAY, s.PERSONA_ID,
+        s.DURATION_MS, s.TOTAL_TOKENS, s.N_SQL_ERRORS, s.IS_REPHRASED, s.POSITIVE, s.BILLING_REQUEST_ID);
+    merged := SQLROWCOUNT;
+    -- A full rebuild (also run when trace_scope changes) drops traces the views no longer return, so a scope switch
+    -- leaves no production or out-of-scope rows behind in the facts every page reads.
+    IF (:FULL_REBUILD) THEN
+        DELETE FROM {{fw}}.TRACE_BASE t WHERE t.AGENT_ID = :AGENT_ID
+          AND NOT EXISTS (SELECT 1 FROM {{fw}}.V_TRACES v WHERE v.AGENT_ID = t.AGENT_ID AND v.REQUEST_ID = t.REQUEST_ID);
+    END IF;
+
+    -- Credits: token credits + attributed SQL credits from CORTEX_AGENT_USAGE_HISTORY (lags; retried while NULL).
+    UPDATE {{fw}}.TRACE_BASE t SET CREDITS = u.CREDITS
+    FROM (SELECT REQUEST_ID, SUM(COALESCE(TOKEN_CREDITS, 0) + COALESCE(METADATA:sql_query_credits::FLOAT, 0)
+                                 + COALESCE(METADATA:ai_functions_credits::FLOAT, 0)) AS CREDITS
+          FROM SNOWFLAKE.ACCOUNT_USAGE.CORTEX_AGENT_USAGE_HISTORY
+          WHERE AGENT_DATABASE_NAME || '.' || AGENT_SCHEMA_NAME || '.' || AGENT_NAME = :AGENT_ID
+            AND START_TIME >= DATEADD(day, -15, CURRENT_TIMESTAMP())
+          GROUP BY 1) u
+    WHERE t.AGENT_ID = :AGENT_ID AND t.CREDITS IS NULL AND t.BILLING_REQUEST_ID = u.REQUEST_ID
+      AND t.START_TS >= DATEADD(day, -14, CURRENT_TIMESTAMP());
+    billed := SQLROWCOUNT;
+
+    MERGE INTO {{fw}}.WATERMARKS w USING (SELECT :AGENT_ID AS A) s ON w.AGENT_ID = s.A AND w.STEP = 'facts_base'
+    WHEN MATCHED THEN UPDATE SET LAST_TS = (SELECT MAX(START_TS) FROM {{fw}}.TRACE_BASE WHERE AGENT_ID = :AGENT_ID),
+                                 LAST_RUN = CURRENT_TIMESTAMP(), ROWS_DONE = :merged
+    WHEN NOT MATCHED THEN INSERT (AGENT_ID, STEP, LAST_TS, ROWS_DONE)
+        VALUES (s.A, 'facts_base', (SELECT MAX(START_TS) FROM {{fw}}.TRACE_BASE WHERE AGENT_ID = :AGENT_ID), :merged);
+    RETURN OBJECT_CONSTRUCT('merged', :merged, 'newly_billed', :billed);
+END;
+$$;
+
+------------------------------------------------------------------------------------------------ dynamic tables
+-- Trace-level judge summary over the active judge of each metric (any status) plus frozen-only fields.
+CREATE OR REPLACE DYNAMIC TABLE {{fw}}.TRACE_JUDGE
+  TARGET_LAG = 'DOWNSTREAM' WAREHOUSE = {{wh}}
+  COMMENT = 'Per trace: mean reference-free score over active judges, frozen-judge min, per-metric scores'
+AS
+SELECT s.AGENT_ID, s.REQUEST_ID,
+       AVG(s.SCORE)                                        AS RF_MEAN,
+       MIN(s.SCORE)                                        AS RF_MIN,
+       MIN(IFF(j.STATUS = 'FROZEN', s.SCORE, NULL))        AS FROZEN_MIN,
+       COUNT_IF(j.STATUS = 'FROZEN')                       AS N_FROZEN,
+       OBJECT_AGG(s.METRIC, s.SCORE::VARIANT)              AS SCORES
+FROM (SELECT * FROM {{fw}}.SCORES   -- concurrent scoring passes can write a trace twice: keep the latest score
+      QUALIFY ROW_NUMBER() OVER (PARTITION BY AGENT_ID, REQUEST_ID, JUDGE_VERSION_ID ORDER BY SCORED_AT DESC) = 1) s
+JOIN {{fw}}.JUDGE_VERSIONS j ON j.AGENT_ID = s.AGENT_ID AND j.JUDGE_VERSION_ID = s.JUDGE_VERSION_ID AND j.STATUS <> 'RETIRED'
+JOIN (SELECT AGENT_ID, METRIC, MAX(VERSION_NO) AS V FROM {{fw}}.JUDGE_VERSIONS WHERE STATUS <> 'RETIRED' GROUP BY 1, 2) lv
+  ON lv.AGENT_ID = j.AGENT_ID AND lv.METRIC = j.METRIC AND lv.V = j.VERSION_NO
+GROUP BY 1, 2;
+
+-- One row per (trace, concept). N_CONCEPTS_IN_LAYER lets consumers weight fractionally if they ever must sum across
+-- concepts; ROLE = primary when any candidate mapped the concept as primary.
+CREATE OR REPLACE DYNAMIC TABLE {{fw}}.TRACE_CONCEPT
+  TARGET_LAG = 'DOWNSTREAM' WAREHOUSE = {{wh}}
+  COMMENT = 'Many-to-many trace -> concept facts; a trace appears once per concept'
+AS
+WITH tc AS (
+    SELECT AGENT_ID, SOURCE_ID AS REQUEST_ID, CONCEPT_ID, ANY_VALUE(LAYER) AS LAYER,
+           MAX(CONFIDENCE) AS CONFIDENCE, BOOLOR_AGG(ROLE = 'primary') AS IS_PRIMARY
+    FROM {{fw}}.CONCEPT_MAP WHERE SOURCE = 'TRACE'
+    GROUP BY 1, 2, 3
+)
+SELECT tc.AGENT_ID, tc.REQUEST_ID, tc.CONCEPT_ID, tc.LAYER, tc.CONFIDENCE, tc.IS_PRIMARY,
+       COUNT(*) OVER (PARTITION BY tc.AGENT_ID, tc.REQUEST_ID, tc.LAYER) AS N_CONCEPTS_IN_LAYER,
+       b.SOURCE, b.RUN_NAME, b.ALIAS, b.VERSION_NAME, b.DAY, b.START_TS, b.PERSONA_ID, b.DURATION_MS, b.TOTAL_TOKENS,
+       b.CREDITS, b.IS_REPHRASED, b.FEEDBACK_POSITIVE, b.N_SQL_ERRORS,
+       j.RF_MEAN, j.RF_MIN, j.FROZEN_MIN, j.SCORES
+FROM tc
+JOIN {{fw}}.TRACE_BASE b ON b.AGENT_ID = tc.AGENT_ID AND b.REQUEST_ID = tc.REQUEST_ID
+LEFT JOIN {{fw}}.TRACE_JUDGE j ON j.AGENT_ID = tc.AGENT_ID AND j.REQUEST_ID = tc.REQUEST_ID;
+
+-- Production concept x day x alias x persona. Every measure is over DISTINCT traces of that concept.
+CREATE OR REPLACE DYNAMIC TABLE {{fw}}.CONCEPT_DAY
+  TARGET_LAG = '1 hour' WAREHOUSE = {{wh}}
+  COMMENT = 'Prod volume, reference-free bands, rephrase, feedback, cost and p95 latency by concept x day x alias x persona'
+AS
+SELECT tc.AGENT_ID, tc.DAY, tc.CONCEPT_ID, tc.LAYER, tc.ALIAS, COALESCE(tc.PERSONA_ID, 'unknown') AS PERSONA_ID,
+       COUNT(*)                                        AS N_TRACES,
+       COUNT_IF(tc.IS_PRIMARY)                         AS N_PRIMARY,
+       AVG(tc.RF_MEAN)                                 AS RF_MEAN,
+       COUNT_IF(tc.RF_MIN < 0.5)                       AS N_RF_LOW,       -- band 0 / 0.33
+       COUNT_IF(tc.RF_MIN >= 0.5 AND tc.RF_MIN < 0.9)  AS N_RF_MID,       -- band 0.67
+       COUNT_IF(tc.RF_MIN >= 0.9)                      AS N_RF_HIGH,      -- band 1
+       COUNT_IF(tc.FROZEN_MIN < 0.5)                   AS N_FROZEN_LOW,
+       COUNT_IF(tc.IS_REPHRASED)                       AS N_REPHRASE,
+       COUNT_IF(tc.FEEDBACK_POSITIVE = FALSE)          AS N_DOWN,
+       COUNT_IF(tc.FEEDBACK_POSITIVE = TRUE)           AS N_UP,
+       COUNT_IF(tc.N_SQL_ERRORS > 0)                   AS N_SQL_ERR,
+       SUM(tc.CREDITS)                                 AS CREDITS,
+       COUNT_IF(tc.CREDITS IS NOT NULL)                AS N_BILLED,
+       APPROX_PERCENTILE(tc.DURATION_MS, 0.95)         AS P95_MS,
+       AVG(tc.TOTAL_TOKENS)                            AS AVG_TOKENS
+FROM {{fw}}.TRACE_CONCEPT tc
+WHERE tc.SOURCE = 'PROD'
+GROUP BY 1, 2, 3, 4, 5, 6;
+
+-- Eval run x concept: built-in correctness and reference-free mean per concept. Concepts come from the dataset row
+-- (RESOLVE source EVAL_ROW, else question hints) and from resolving the eval trace itself; distinct per record.
+CREATE OR REPLACE DYNAMIC TABLE {{fw}}.EVAL_CONCEPT
+  TARGET_LAG = 'DOWNSTREAM' WAREHOUSE = {{wh}}
+  COMMENT = 'Eval run x concept: answer_correctness, tool selection, logical consistency, RF mean; distinct records'
+AS
+WITH rec_concept AS (
+    SELECT rr.AGENT_ID, rr.RUN_NAME, rr.REQUEST_ID, m.CONCEPT_ID, m.LAYER
+    FROM {{fw}}.RUN_RESULTS rr
+    JOIN {{fw}}.CONCEPT_MAP m ON m.AGENT_ID = rr.AGENT_ID AND m.SOURCE = 'EVAL_ROW' AND m.SOURCE_ID = rr.ROW_ID
+    UNION
+    SELECT x.AGENT_ID, x.RUN_NAME, x.REQUEST_ID, x.CONCEPT_ID, c.LAYER
+    FROM (SELECT rr.AGENT_ID, rr.RUN_NAME, rr.REQUEST_ID, h.VALUE::STRING AS CONCEPT_ID
+          FROM {{fw}}.RUN_RESULTS rr
+          JOIN {{fw}}.QUESTIONS q ON q.AGENT_ID = rr.AGENT_ID AND q.QUESTION_ID = rr.QUESTION_ID,
+          LATERAL FLATTEN(q.CONCEPT_HINTS) h) x
+    LEFT JOIN {{fw}}.CONCEPTS c ON c.AGENT_ID = x.AGENT_ID AND c.CONCEPT_ID = x.CONCEPT_ID
+    UNION
+    SELECT rr.AGENT_ID, rr.RUN_NAME, rr.REQUEST_ID, m.CONCEPT_ID, m.LAYER
+    FROM {{fw}}.RUN_RESULTS rr
+    JOIN {{fw}}.CONCEPT_MAP m ON m.AGENT_ID = rr.AGENT_ID AND m.SOURCE = 'TRACE' AND m.SOURCE_ID = rr.REQUEST_ID
+), rec AS (
+    SELECT AGENT_ID, RUN_NAME, REQUEST_ID,
+           MAX(IFF(METRIC = 'answer_correctness', SCORE, NULL))      AS ANSWER_CORRECTNESS,
+           MAX(IFF(METRIC = 'logical_consistency', SCORE, NULL))     AS LOGICAL_CONSISTENCY,
+           MAX(IFF(METRIC = 'tool_selection_accuracy', SCORE, NULL)) AS TOOL_SELECTION
+    FROM {{fw}}.RUN_SCORES GROUP BY 1, 2, 3
+)
+SELECT rc.AGENT_ID, rc.RUN_NAME, ru.ALIAS, ru.VERSION_NAME, ru.VARIANT_ID, ru.DATASET_VERSION, rc.CONCEPT_ID,
+       ANY_VALUE(rc.LAYER)                       AS LAYER,
+       COUNT(DISTINCT rc.REQUEST_ID)             AS N_RECORDS,
+       AVG(r.ANSWER_CORRECTNESS)                 AS ANSWER_CORRECTNESS,
+       AVG(r.LOGICAL_CONSISTENCY)                AS LOGICAL_CONSISTENCY,
+       AVG(r.TOOL_SELECTION)                     AS TOOL_SELECTION,
+       AVG(j.RF_MEAN)                            AS RF_MEAN,
+       AVG(b.CREDITS)                            AS CREDITS_PER_RECORD
+FROM (SELECT DISTINCT * FROM rec_concept) rc
+JOIN {{fw}}.RUNS ru ON ru.AGENT_ID = rc.AGENT_ID AND ru.RUN_NAME = rc.RUN_NAME
+LEFT JOIN rec r ON r.AGENT_ID = rc.AGENT_ID AND r.RUN_NAME = rc.RUN_NAME AND r.REQUEST_ID = rc.REQUEST_ID
+LEFT JOIN {{fw}}.TRACE_JUDGE j ON j.AGENT_ID = rc.AGENT_ID AND j.REQUEST_ID = rc.REQUEST_ID
+LEFT JOIN {{fw}}.TRACE_BASE b ON b.AGENT_ID = rc.AGENT_ID AND b.REQUEST_ID = rc.REQUEST_ID
+GROUP BY 1, 2, 3, 4, 5, 6, 7;
+
+-- Coverage & drift per concept: prod traffic share vs latest eval dataset share; prod RF vs eval RF (drift).
+CREATE OR REPLACE DYNAMIC TABLE {{fw}}.COVERAGE
+  TARGET_LAG = '1 hour' WAREHOUSE = {{wh}}
+  COMMENT = 'Per concept: prod share vs eval share (coverage), prod RF vs eval RF (drift)'
+AS
+WITH prod AS (
+    SELECT AGENT_ID, CONCEPT_ID, ANY_VALUE(LAYER) AS LAYER, COUNT(*) AS PROD_TRACES, AVG(RF_MEAN) AS PROD_RF,
+           AVG(IFF(IS_REPHRASED OR FEEDBACK_POSITIVE = FALSE, 1, 0)) AS PROD_FRICTION_RATE
+    FROM {{fw}}.TRACE_CONCEPT WHERE SOURCE = 'PROD' GROUP BY 1, 2
+), prod_tot AS (SELECT AGENT_ID, COUNT(*) AS N FROM {{fw}}.TRACE_BASE WHERE SOURCE = 'PROD' GROUP BY 1),
+latest AS (
+    SELECT AGENT_ID, MAX(DATASET_VERSION) AS V FROM {{fw}}.DATASET_VERSIONS GROUP BY 1
+), rows_latest AS (
+    SELECT r.AGENT_ID, r.ROW_ID, r.QUESTION_ID FROM {{fw}}.DATASET_ROWS r
+    JOIN latest l ON l.AGENT_ID = r.AGENT_ID AND l.V = r.DATASET_VERSION
+), row_concept AS (
+    SELECT rl.AGENT_ID, rl.ROW_ID, m.CONCEPT_ID FROM rows_latest rl
+    JOIN {{fw}}.CONCEPT_MAP m ON m.AGENT_ID = rl.AGENT_ID AND m.SOURCE = 'EVAL_ROW' AND m.SOURCE_ID = rl.ROW_ID
+    UNION
+    SELECT rl.AGENT_ID, rl.ROW_ID, h.VALUE::STRING FROM rows_latest rl
+    JOIN {{fw}}.QUESTIONS q ON q.AGENT_ID = rl.AGENT_ID AND q.QUESTION_ID = rl.QUESTION_ID,
+    LATERAL FLATTEN(q.CONCEPT_HINTS) h
+), ev AS (SELECT AGENT_ID, CONCEPT_ID, COUNT(DISTINCT ROW_ID) AS EVAL_ROWS FROM row_concept GROUP BY 1, 2),
+ev_tot AS (SELECT AGENT_ID, COUNT(*) AS N FROM rows_latest GROUP BY 1),
+ev_score AS (
+    SELECT AGENT_ID, CONCEPT_ID, SUM(N_RECORDS) AS EVAL_RECORDS,
+           SUM(ANSWER_CORRECTNESS * N_RECORDS) / NULLIF(SUM(IFF(ANSWER_CORRECTNESS IS NULL, 0, N_RECORDS)), 0) AS EVAL_CORRECTNESS,
+           SUM(RF_MEAN * N_RECORDS) / NULLIF(SUM(IFF(RF_MEAN IS NULL, 0, N_RECORDS)), 0) AS EVAL_RF
+    FROM {{fw}}.EVAL_CONCEPT GROUP BY 1, 2
+), keys AS (
+    SELECT AGENT_ID, CONCEPT_ID FROM prod UNION SELECT AGENT_ID, CONCEPT_ID FROM ev
+)
+SELECT k.AGENT_ID, k.CONCEPT_ID, COALESCE(p.LAYER, c.LAYER) AS LAYER, c.NAME AS CONCEPT_NAME, c.IS_MODELED,
+       COALESCE(p.PROD_TRACES, 0)                              AS PROD_TRACES,
+       COALESCE(p.PROD_TRACES, 0) / NULLIF(pt.N, 0)            AS PROD_SHARE,
+       COALESCE(ev.EVAL_ROWS, 0)                               AS EVAL_ROWS,
+       COALESCE(ev.EVAL_ROWS, 0) / NULLIF(et.N, 0)             AS EVAL_SHARE,
+       (COALESCE(ev.EVAL_ROWS, 0) / NULLIF(et.N, 0)) / NULLIF(COALESCE(p.PROD_TRACES, 0) / NULLIF(pt.N, 0), 0) AS COVERAGE_RATIO,
+       p.PROD_RF, es.EVAL_RF, p.PROD_RF - es.EVAL_RF            AS RF_DRIFT,       -- negative = prod worse than eval
+       es.EVAL_CORRECTNESS, es.EVAL_RECORDS, p.PROD_FRICTION_RATE,
+       CASE WHEN COALESCE(ev.EVAL_ROWS, 0) = 0 AND COALESCE(p.PROD_TRACES, 0) > 0 THEN 'UNCOVERED'
+            WHEN COALESCE(p.PROD_TRACES, 0) = 0 THEN 'EVAL_ONLY'
+            WHEN (COALESCE(ev.EVAL_ROWS, 0) / NULLIF(et.N, 0)) / NULLIF(p.PROD_TRACES / NULLIF(pt.N, 0), 0) < 0.5 THEN 'UNDER'
+            ELSE 'OK' END                                       AS COVERAGE_STATUS
+FROM keys k
+LEFT JOIN prod p      ON p.AGENT_ID = k.AGENT_ID AND p.CONCEPT_ID = k.CONCEPT_ID
+LEFT JOIN prod_tot pt ON pt.AGENT_ID = k.AGENT_ID
+LEFT JOIN ev          ON ev.AGENT_ID = k.AGENT_ID AND ev.CONCEPT_ID = k.CONCEPT_ID
+LEFT JOIN ev_tot et   ON et.AGENT_ID = k.AGENT_ID
+LEFT JOIN ev_score es ON es.AGENT_ID = k.AGENT_ID AND es.CONCEPT_ID = k.CONCEPT_ID
+LEFT JOIN {{fw}}.CONCEPTS c ON c.AGENT_ID = k.AGENT_ID AND c.CONCEPT_ID = k.CONCEPT_ID;
+
+-- Per concept Pareto frontier across eval runs (correctness up, credits/record down). Runs compared within a concept
+-- only when both have >= 2 records on it.
+CREATE OR REPLACE DYNAMIC TABLE {{fw}}.CONCEPT_FRONTIER
+  TARGET_LAG = '1 hour' WAREHOUSE = {{wh}} REFRESH_MODE = FULL
+  COMMENT = 'Per concept x eval run: correctness, RF, credits per record, Pareto flag within the concept'
+AS
+WITH e AS (
+    SELECT * FROM {{fw}}.EVAL_CONCEPT WHERE N_RECORDS >= 2 AND ANSWER_CORRECTNESS IS NOT NULL
+)
+SELECT a.AGENT_ID, a.CONCEPT_ID, a.LAYER, a.RUN_NAME, a.ALIAS, a.VERSION_NAME, a.VARIANT_ID, a.DATASET_VERSION,
+       a.N_RECORDS, a.ANSWER_CORRECTNESS, a.RF_MEAN, a.CREDITS_PER_RECORD,
+       NOT EXISTS (
+           SELECT 1 FROM e b
+           WHERE b.AGENT_ID = a.AGENT_ID AND b.CONCEPT_ID = a.CONCEPT_ID AND b.RUN_NAME <> a.RUN_NAME
+             AND b.ANSWER_CORRECTNESS >= a.ANSWER_CORRECTNESS
+             AND COALESCE(b.CREDITS_PER_RECORD, 1e9) <= COALESCE(a.CREDITS_PER_RECORD, 1e9)
+             AND (b.ANSWER_CORRECTNESS > a.ANSWER_CORRECTNESS
+                  OR COALESCE(b.CREDITS_PER_RECORD, 1e9) < COALESCE(a.CREDITS_PER_RECORD, 1e9))
+       ) AS IS_PARETO,
+       RANK() OVER (PARTITION BY a.AGENT_ID, a.CONCEPT_ID ORDER BY a.ANSWER_CORRECTNESS DESC, a.CREDITS_PER_RECORD) AS CORRECTNESS_RANK
+FROM e a;
+
+-- Refreshes TRACE_BASE then every Dynamic Table in dependency order (DTs also refresh on their own lag).
+CREATE OR REPLACE PROCEDURE {{fw}}.REFRESH(AGENT_ID STRING)
+RETURNS VARIANT
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    base VARIANT;
+BEGIN
+    USE DATABASE {{db}};
+    CALL {{fw}}.REFRESH_BASE(:AGENT_ID) INTO :base;
+    ALTER DYNAMIC TABLE {{fw}}.TRACE_JUDGE REFRESH;
+    ALTER DYNAMIC TABLE {{fw}}.TRACE_CONCEPT REFRESH;
+    ALTER DYNAMIC TABLE {{fw}}.CONCEPT_DAY REFRESH;
+    ALTER DYNAMIC TABLE {{fw}}.EVAL_CONCEPT REFRESH;
+    ALTER DYNAMIC TABLE {{fw}}.COVERAGE REFRESH;
+    ALTER DYNAMIC TABLE {{fw}}.CONCEPT_FRONTIER REFRESH;
+    RETURN OBJECT_CONSTRUCT('base', :base,
+        'concept_day_rows', (SELECT COUNT(*) FROM {{fw}}.CONCEPT_DAY WHERE AGENT_ID = :AGENT_ID),
+        'coverage_rows', (SELECT COUNT(*) FROM {{fw}}.COVERAGE WHERE AGENT_ID = :AGENT_ID),
+        'concept_frontier_rows', (SELECT COUNT(*) FROM {{fw}}.CONCEPT_FRONTIER WHERE AGENT_ID = :AGENT_ID));
+END;
+$$;

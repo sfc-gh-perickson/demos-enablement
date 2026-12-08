@@ -1,0 +1,182 @@
+-- 10 Serve: semantic view over the facts, Cortex Search over resolved intents, FLYWHEEL_ANALYST agent.
+-- Search indexes DERIVED text only ({{fw}}.INTENT_CANDIDATES intent + evidence span, with concepts and judge bands);
+-- raw question/answer text stays in AI_OBSERVABILITY_EVENTS (services refresh as owner and cannot read events).
+-- One agent serves every registered flywheel agent: every table carries AGENT_ID and the app prefixes the agent in focus.
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+
+-- Concept dimension for the SV (one row per agent x concept).
+CREATE OR REPLACE VIEW {{fw}}.V_CONCEPTS AS
+SELECT AGENT_ID, CONCEPT_ID, LAYER, NAME AS CONCEPT_NAME, DESCRIPTION, IS_MODELED, STATUS, ORIGIN
+FROM {{fw}}.CONCEPTS;
+
+-- Per-agent trace totals so all-traffic numbers never come from summing per-concept rows.
+CREATE OR REPLACE VIEW {{fw}}.V_TRAFFIC_DAY AS
+SELECT AGENT_ID, DAY, ALIAS, SOURCE, COUNT(*) AS N_TRACES, SUM(CREDITS) AS CREDITS,
+       COUNT_IF(FEEDBACK_POSITIVE = FALSE) AS N_DOWN, COUNT_IF(IS_REPHRASED) AS N_REPHRASE,
+       APPROX_PERCENTILE(DURATION_MS, 0.95) AS P95_MS
+FROM {{fw}}.TRACE_BASE GROUP BY 1, 2, 3, 4;
+
+CREATE OR REPLACE SEMANTIC VIEW {{fw}}.INTENT_PERF_SV
+  TABLES (
+    concepts AS {{fw}}.V_CONCEPTS PRIMARY KEY (AGENT_ID, CONCEPT_ID)
+      WITH SYNONYMS = ('intents', 'topics', 'ontology concepts')
+      COMMENT = 'Intent ontology concepts per agent. LAYER = business (metric/entity), intent_type (lookup/trend/...), capability (tool/data path).',
+    concept_day AS {{fw}}.CONCEPT_DAY PRIMARY KEY (AGENT_ID, DAY, CONCEPT_ID, ALIAS, PERSONA_ID)
+      COMMENT = 'Production traffic per concept x day x agent alias x persona. A trace with several concepts is counted under each: never add N_TRACES across concepts for a total, use traffic.',
+    coverage AS {{fw}}.COVERAGE PRIMARY KEY (AGENT_ID, CONCEPT_ID)
+      COMMENT = 'Per concept: production share vs eval dataset share (coverage), production vs eval reference-free score (drift).',
+    eval_concept AS {{fw}}.EVAL_CONCEPT PRIMARY KEY (AGENT_ID, RUN_NAME, CONCEPT_ID)
+      COMMENT = 'Eval run x concept: built-in answer correctness and reference-free mean.',
+    run_cost AS {{fw}}.RUN_COST PRIMARY KEY (AGENT_ID, RUN_NAME)
+      WITH SYNONYMS = ('eval runs', 'experiments', 'variants')
+      COMMENT = 'One row per eval run: correctness, credits per request, credits per correct answer.',
+    traffic AS {{fw}}.V_TRAFFIC_DAY PRIMARY KEY (AGENT_ID, DAY, ALIAS, SOURCE)
+      COMMENT = 'Total traffic per agent x day x alias (each trace once). Use for totals and shares.'
+  )
+  RELATIONSHIPS (
+    day_to_concept AS concept_day (AGENT_ID, CONCEPT_ID) REFERENCES concepts,
+    coverage_to_concept AS coverage (AGENT_ID, CONCEPT_ID) REFERENCES concepts,
+    eval_to_concept AS eval_concept (AGENT_ID, CONCEPT_ID) REFERENCES concepts
+  )
+  FACTS (
+    concept_day.n_traces AS N_TRACES,
+    concept_day.n_rf_low AS N_RF_LOW COMMENT = 'Traces whose worst reference-free judge band is 0 or 0.25',
+    concept_day.n_frozen_low AS N_FROZEN_LOW COMMENT = 'Traces a calibrated (frozen) judge scored 0.5 or below',
+    concept_day.n_rephrase AS N_REPHRASE,
+    concept_day.n_down AS N_DOWN,
+    concept_day.n_up AS N_UP,
+    concept_day.credits AS CREDITS,
+    concept_day.rf_mean AS RF_MEAN,
+    concept_day.p95_ms AS P95_MS,
+    coverage.prod_share AS PROD_SHARE,
+    coverage.eval_share AS EVAL_SHARE,
+    coverage.coverage_ratio AS COVERAGE_RATIO,
+    coverage.rf_drift AS RF_DRIFT,
+    coverage.prod_rf AS PROD_RF,
+    coverage.eval_rf AS EVAL_RF,
+    coverage.prod_traces AS PROD_TRACES,
+    coverage.eval_rows AS EVAL_ROWS,
+    eval_concept.answer_correctness AS ANSWER_CORRECTNESS,
+    eval_concept.n_records AS N_RECORDS,
+    run_cost.correct_rate AS CORRECT_RATE,
+    run_cost.credits_per_request AS CREDITS_PER_REQUEST,
+    run_cost.credits_per_correct AS CREDITS_PER_CORRECT,
+    run_cost.run_correctness AS ANSWER_CORRECTNESS,
+    traffic.total_traces AS N_TRACES,
+    traffic.total_credits AS CREDITS
+  )
+  DIMENSIONS (
+    concepts.agent_id AS AGENT_ID COMMENT = 'Agent FQN (DB.SCHEMA.NAME); always filter to the agent in focus',
+    concepts.concept_id AS CONCEPT_ID,
+    concepts.concept_name AS CONCEPT_NAME,
+    concepts.layer AS LAYER COMMENT = 'business | intent_type | capability',
+    concepts.is_modeled AS IS_MODELED COMMENT = 'FALSE = users ask for it but the agent has no governed path',
+    concept_day.day AS DAY,
+    concept_day.alias AS ALIAS WITH SYNONYMS = ('agent version', 'variant'),
+    concept_day.persona_id AS PERSONA_ID,
+    concept_day.cd_agent AS AGENT_ID,
+    coverage.coverage_status AS COVERAGE_STATUS COMMENT = 'UNCOVERED | UNDER | OK | EVAL_ONLY',
+    coverage.cov_agent AS AGENT_ID,
+    eval_concept.run_name AS RUN_NAME,
+    eval_concept.eval_alias AS ALIAS,
+    run_cost.run_name AS RUN_NAME,
+    run_cost.alias AS ALIAS,
+    run_cost.rc_agent AS AGENT_ID,
+    run_cost.dataset_version AS DATASET_VERSION,
+    traffic.day AS DAY,
+    traffic.alias AS ALIAS,
+    traffic.source AS SOURCE COMMENT = 'PROD | EVAL',
+    traffic.t_agent AS AGENT_ID
+  )
+  METRICS (
+    concept_day.traces AS SUM(concept_day.n_traces) COMMENT = 'Traces touching the concept (per concept only)',
+    concept_day.low_band_rate AS SUM(concept_day.n_rf_low) / NULLIF(SUM(concept_day.n_traces), 0)
+      COMMENT = 'Share of the concept''s traces in reference-free band 0 or 0.25',
+    concept_day.thumbs_down_rate AS SUM(concept_day.n_down) / NULLIF(SUM(concept_day.n_traces), 0),
+    concept_day.rephrase_rate AS SUM(concept_day.n_rephrase) / NULLIF(SUM(concept_day.n_traces), 0),
+    concept_day.concept_credits AS SUM(concept_day.credits),
+    concept_day.avg_rf AS SUM(concept_day.rf_mean * concept_day.n_traces) / NULLIF(SUM(IFF(concept_day.rf_mean IS NULL, 0, concept_day.n_traces)), 0)
+      COMMENT = 'Trace-weighted mean reference-free score',
+    coverage.avg_coverage_ratio AS AVG(coverage.coverage_ratio),
+    eval_concept.eval_correctness AS SUM(eval_concept.answer_correctness * eval_concept.n_records) / NULLIF(SUM(eval_concept.n_records), 0),
+    run_cost.correct_rate_avg AS AVG(run_cost.correct_rate),
+    run_cost.credits_per_request_avg AS AVG(run_cost.credits_per_request),
+    traffic.total_traffic AS SUM(traffic.total_traces) COMMENT = 'All traces, each counted once',
+    traffic.total_cost AS SUM(traffic.total_credits)
+  )
+  COMMENT = 'Agent intent flywheel: production intent performance, eval coverage/drift and experiment cost by concept';
+
+-- Search over resolved intents with their concepts, alias and judge band (derived values only).
+CREATE OR REPLACE VIEW {{fw}}.V_INTENT_DOCS AS
+SELECT ic.AGENT_ID, ic.SOURCE_ID AS REQUEST_ID, ic.CANDIDATE_ID,
+       ic.INTENT_TEXT || COALESCE(' | evidence: ' || NULLIF(ic.EVIDENCE_SPAN, ic.INTENT_TEXT), '') AS INTENT_DOC,
+       COALESCE(NULLIF(LISTAGG(DISTINCT m.CONCEPT_ID, ', ') WITHIN GROUP (ORDER BY m.CONCEPT_ID), ''), 'unresolved') AS CONCEPTS,
+       MAX(b.ALIAS) AS ALIAS, MAX(b.DAY)::STRING AS DAY, MAX(b.SOURCE) AS SOURCE,
+       MAX(IFF(j.RF_MIN IS NULL, 'unscored', IFF(j.RF_MIN <= 0.25, 'low', IFF(j.RF_MIN = 0.5, 'mid', 'high')))) AS RF_BAND
+FROM {{fw}}.INTENT_CANDIDATES ic
+LEFT JOIN {{fw}}.CONCEPT_MAP m ON m.AGENT_ID = ic.AGENT_ID AND m.SOURCE = ic.SOURCE AND m.SOURCE_ID = ic.SOURCE_ID
+     AND m.CANDIDATE_ID = ic.CANDIDATE_ID
+LEFT JOIN {{fw}}.TRACE_BASE b ON b.AGENT_ID = ic.AGENT_ID AND b.REQUEST_ID = ic.SOURCE_ID
+LEFT JOIN (SELECT AGENT_ID, REQUEST_ID, MIN(SCORE) AS RF_MIN FROM {{fw}}.SCORES GROUP BY 1, 2) j  -- base table: search
+       ON j.AGENT_ID = ic.AGENT_ID AND j.REQUEST_ID = ic.SOURCE_ID                              -- cannot read DTs
+WHERE ic.SOURCE = 'TRACE'
+GROUP BY 1, 2, 3, 4;
+
+CREATE OR REPLACE CORTEX SEARCH SERVICE {{fw}}.INTENT_SEARCH
+  ON INTENT_DOC
+  ATTRIBUTES AGENT_ID, CONCEPTS, ALIAS, DAY, SOURCE, RF_BAND
+  WAREHOUSE = {{wh}}
+  TARGET_LAG = '1 hour'
+  COMMENT = 'Resolved user intents with concepts, alias and reference-free band'
+AS SELECT AGENT_ID, REQUEST_ID, CANDIDATE_ID, INTENT_DOC, CONCEPTS, ALIAS, DAY, SOURCE, RF_BAND FROM {{fw}}.V_INTENT_DOCS;
+
+CREATE OR REPLACE AGENT {{fw}}.FLYWHEEL_ANALYST
+  COMMENT = 'Answers questions about agent intent performance, coverage, drift and experiments'
+  PROFILE = '{"display_name": "Flywheel Analyst"}'
+  FROM SPECIFICATION $$
+models:
+  orchestration: auto
+orchestration:
+  budget:
+    seconds: 120
+    tokens: 32000
+instructions:
+  orchestration: >
+    You analyze how a Cortex Agent performs for the intents its users bring. Each message starts with
+    "[agent in focus: DB.SCHEMA.NAME]": always filter AGENT_ID to that agent. Concepts live in three layers:
+    business (what metric or entity), intent_type (lookup, trend, compare, rank, define, ...) and capability
+    (which tool or data path answers it). One trace can carry several concepts, so per-concept trace counts overlap:
+    for totals or shares of all traffic use the traffic table (total_traffic), never a sum over concepts.
+    Use intent_analytics for volumes, low-band rates, rephrase and thumbs-down rates, cost, eval coverage, drift,
+    and experiment correctness / credits. Use intent_search to find example user intents for a concept or phrase
+    (filter AGENT_ID; RF_BAND = 'low' for failing ones). Reference-free scores come from judges; only judges marked
+    frozen are calibrated against labels, so call other scores indicative.
+  response: >
+    Lead with the answer and the numbers. Name concepts by name and id. When ranking or comparing concepts or runs,
+    call data_to_chart. Say when a number comes from uncalibrated judges or from partial billing.
+tools:
+  - tool_spec:
+      type: "cortex_analyst_text_to_sql"
+      name: "intent_analytics"
+      description: "Concept-level production performance, eval coverage and drift, eval runs and experiment cost for flywheel agents."
+  - tool_spec:
+      type: "cortex_search"
+      name: "intent_search"
+      description: "Search resolved user intents (intent text and evidence span) with their concepts, agent alias, day and judge band."
+  - tool_spec:
+      type: "data_to_chart"
+      name: "data_to_chart"
+      description: "Chart intent_analytics results."
+tool_resources:
+  intent_analytics:
+    execution_environment:
+      type: "warehouse"
+      warehouse: "{{wh}}"
+    semantic_view: "{{db}}.{{fw}}.INTENT_PERF_SV"
+  intent_search:
+    search_service: "{{db}}.{{fw}}.INTENT_SEARCH"
+    id_column: "REQUEST_ID"
+    title_column: "CONCEPTS"
+    max_results: 8
+$$;

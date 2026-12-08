@@ -1,0 +1,457 @@
+-- 06 Judge calibration + freeze gate.
+-- Labels: HUMAN (app review queue) and TIER_A (Snowflake built-in eval scores on eval-run traces, only for Tier B metrics
+-- whose {{fw}}.METRICS.CALIBRATES_TO names a true analog). Built-ins score 0/0.33/0.67/1, the same four bands the judges use.
+-- Human labels win over Tier A labels for the same (trace, metric).
+-- Gate ({{fw}}.SETTINGS): weighted kappa >= freeze_kappa AND exact-band agreement >= freeze_band_agreement on the
+-- HOLDOUT split, with at least min_cal_labels holdout pairs. Passing -> FROZEN; only frozen judges drive escalation.
+USE DATABASE {{db}};
+USE SCHEMA {{fw}};
+
+MERGE INTO {{fw}}.SETTINGS t USING (
+    SELECT KEY, PARSE_JSON(VALUE_JSON) AS VALUE, NOTE FROM VALUES
+      ('min_cal_labels', '10', 'Minimum holdout label pairs before a judge may freeze'),
+      ('cal_holdout_share', '0.5', 'Share of calibration labels held out (deterministic hash split)')
+    AS v(KEY, VALUE_JSON, NOTE)
+) s ON t.AGENT_ID = '*' AND t.KEY = s.KEY
+WHEN NOT MATCHED THEN INSERT (AGENT_ID, KEY, VALUE, NOTE) VALUES ('*', s.KEY, s.VALUE, s.NOTE);
+
+CREATE TABLE IF NOT EXISTS {{fw}}.CAL_LABELS (
+    AGENT_ID     STRING NOT NULL,
+    LABEL_ID     STRING NOT NULL,           -- '<source>:<metric>:<request_id>'
+    REQUEST_ID   STRING NOT NULL,
+    METRIC       STRING NOT NULL,           -- Tier B metric being calibrated
+    LABEL_SCORE  FLOAT NOT NULL,            -- band
+    LABEL_SOURCE STRING NOT NULL,           -- HUMAN | TIER_A
+    SOURCE_DETAIL VARIANT,                  -- e.g. {"builtin":"answer_correctness","raw":0.67,"run_name":...}
+    LABELER      STRING,
+    SPLIT        STRING,                    -- TRAIN | HOLDOUT
+    NOTE         STRING,
+    CREATED_AT   TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, LABEL_ID)
+);
+
+-- Judge prediction for each label, per judge version (copied from {{fw}}.SCORES at calibration time so the report is
+-- reproducible even if scores are later re-run).
+CREATE TABLE IF NOT EXISTS {{fw}}.CAL_PREDICTIONS (
+    AGENT_ID         STRING NOT NULL,
+    JUDGE_VERSION_ID STRING NOT NULL,
+    LABEL_ID         STRING NOT NULL,
+    PRED_SCORE       FLOAT,
+    LABEL_SCORE      FLOAT,
+    SPLIT            STRING,
+    REASON           STRING,
+    PREDICTED_AT     TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (AGENT_ID, JUDGE_VERSION_ID, LABEL_ID)
+);
+
+CREATE TABLE IF NOT EXISTS {{fw}}.CAL_RESULTS (
+    AGENT_ID STRING NOT NULL, JUDGE_VERSION_ID STRING NOT NULL, METRIC STRING, CALIBRATED_AT TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    N_TRAIN NUMBER, N_HOLDOUT NUMBER, KAPPA FLOAT, BAND_AGREEMENT FLOAT, SPEARMAN FLOAT, MAE FLOAT, BIAS FLOAT,
+    LABEL_SOURCES VARIANT, PASSED BOOLEAN, STATUS_AFTER STRING, VERDICT STRING, TOP_DISAGREEMENTS VARIANT
+);
+
+-- Effective labels: one per (trace, metric); HUMAN beats TIER_A.
+CREATE OR REPLACE VIEW {{fw}}.V_CAL_LABELS AS
+SELECT * FROM {{fw}}.CAL_LABELS
+QUALIFY ROW_NUMBER() OVER (PARTITION BY AGENT_ID, REQUEST_ID, METRIC
+                           ORDER BY IFF(LABEL_SOURCE = 'HUMAN', 0, 1), CREATED_AT DESC) = 1;
+
+-- Human label write-back from the app (review queue).
+CREATE OR REPLACE PROCEDURE {{fw}}.ADD_HUMAN_LABEL(AGENT_ID STRING, REQUEST_ID STRING, METRIC STRING, SCORE FLOAT, NOTE STRING DEFAULT NULL)
+RETURNS STRING
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    lid STRING DEFAULT 'HUMAN:' || :METRIC || ':' || :REQUEST_ID;
+    holdout FLOAT;
+BEGIN
+    USE DATABASE {{db}};
+    SELECT VALUE::FLOAT INTO :holdout FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = :AGENT_ID AND KEY = 'cal_holdout_share';
+    MERGE INTO {{fw}}.CAL_LABELS t USING (SELECT 1) s ON t.AGENT_ID = :AGENT_ID AND t.LABEL_ID = :lid
+    WHEN MATCHED THEN UPDATE SET LABEL_SCORE = LEAST(1, GREATEST(0, ROUND(ROUND(:SCORE * 3) / 3, 2))), NOTE = :NOTE,
+                                 LABELER = CURRENT_USER(), CREATED_AT = CURRENT_TIMESTAMP()
+    WHEN NOT MATCHED THEN INSERT (AGENT_ID, LABEL_ID, REQUEST_ID, METRIC, LABEL_SCORE, LABEL_SOURCE, LABELER, SPLIT, NOTE)
+        VALUES (:AGENT_ID, :lid, :REQUEST_ID, :METRIC, LEAST(1, GREATEST(0, ROUND(ROUND(:SCORE * 3) / 3, 2))), 'HUMAN', CURRENT_USER(),
+                IFF(ABS(HASH(:REQUEST_ID || :METRIC)) % 1000 < :holdout * 1000, 'HOLDOUT', 'TRAIN'), :NOTE);
+    INSERT INTO {{fw}}.REVIEWS (AGENT_ID, OBJECT_TYPE, OBJECT_ID, DECISION, COMMENT, PAYLOAD)
+        SELECT :AGENT_ID, 'CAL_LABEL', :lid, 'LABELED', :NOTE, OBJECT_CONSTRUCT('score', :SCORE, 'metric', :METRIC);
+    RETURN :lid;
+END;
+$$;
+
+-- Traces worth a human label next: eval/prod traces where active judges disagree most with each other or with Tier A,
+-- for metrics that have no Tier A analog first. Read by the app's calibration review queue.
+CREATE OR REPLACE VIEW {{fw}}.V_LABEL_QUEUE AS
+SELECT s.AGENT_ID, s.REQUEST_ID, s.METRIC, s.JUDGE_VERSION_ID, s.SCORE AS JUDGE_SCORE, s.REASON,
+       m.CALIBRATES_TO, t.SOURCE, t.ALIAS, t.QUESTION, LEFT(t.ANSWER, 2000) AS ANSWER,
+       IFF(m.CALIBRATES_TO IS NULL, 0, 1) AS PRIORITY_GROUP,
+       ABS(s.SCORE - 0.5) AS CERTAINTY            -- mid-band scores first: most informative labels
+FROM {{fw}}.SCORES s
+JOIN {{fw}}.V_ACTIVE_JUDGES j ON j.AGENT_ID = s.AGENT_ID AND j.JUDGE_VERSION_ID = s.JUDGE_VERSION_ID
+JOIN {{fw}}.METRICS m ON m.AGENT_ID = s.AGENT_ID AND m.METRIC = s.METRIC
+JOIN {{fw}}.V_TRACES t ON t.AGENT_ID = s.AGENT_ID AND t.REQUEST_ID = s.REQUEST_ID
+WHERE NOT EXISTS (SELECT 1 FROM {{fw}}.CAL_LABELS l WHERE l.AGENT_ID = s.AGENT_ID AND l.REQUEST_ID = s.REQUEST_ID
+                  AND l.METRIC = s.METRIC AND l.LABEL_SOURCE = 'HUMAN');
+
+-- Seeds TIER_A labels from built-in eval scores for Tier B metrics with a true analog (incremental, idempotent).
+CREATE OR REPLACE PROCEDURE {{fw}}.SEED_CAL_LABELS(AGENT_ID STRING)
+RETURNS VARIANT
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS
+$$
+DECLARE
+    holdout FLOAT;
+    n NUMBER;
+BEGIN
+    USE DATABASE {{db}};
+    SELECT VALUE::FLOAT INTO :holdout FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = :AGENT_ID AND KEY = 'cal_holdout_share';
+    MERGE INTO {{fw}}.CAL_LABELS t USING (
+        SELECT 'TIER_A:' || m.METRIC || ':' || e.REQUEST_ID AS LABEL_ID, e.REQUEST_ID, m.METRIC,
+               LEAST(1, GREATEST(0, ROUND(ROUND(e.SCORE * 3) / 3, 2))) AS LABEL_SCORE,
+               OBJECT_CONSTRUCT('builtin', e.METRIC_NAME, 'raw', e.SCORE, 'run_name', e.RUN_NAME,
+                                'explanation', LEFT(e.EXPLANATION, 1000)) AS DETAIL
+        FROM {{fw}}.V_EVAL_SCORES e
+        JOIN {{fw}}.METRICS m ON m.AGENT_ID = e.AGENT_ID AND m.TIER = 'B' AND m.CALIBRATES_TO = e.METRIC_NAME
+        WHERE e.AGENT_ID = :AGENT_ID AND e.SCORE IS NOT NULL
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY e.REQUEST_ID, m.METRIC ORDER BY e.TS DESC) = 1
+    ) s ON t.AGENT_ID = :AGENT_ID AND t.LABEL_ID = s.LABEL_ID
+    WHEN NOT MATCHED THEN INSERT (AGENT_ID, LABEL_ID, REQUEST_ID, METRIC, LABEL_SCORE, LABEL_SOURCE, SOURCE_DETAIL, LABELER, SPLIT)
+        VALUES (:AGENT_ID, s.LABEL_ID, s.REQUEST_ID, s.METRIC, s.LABEL_SCORE, 'TIER_A', s.DETAIL, 'builtin',
+                IFF(ABS(HASH(s.REQUEST_ID || s.METRIC)) % 1000 < :holdout * 1000, 'HOLDOUT', 'TRAIN'));
+    n := SQLROWCOUNT;
+    RETURN OBJECT_CONSTRUCT('new_tier_a_labels', :n,
+        'labels_by_metric', (SELECT OBJECT_AGG(METRIC, c) FROM (SELECT METRIC, COUNT(*)::VARIANT c FROM {{fw}}.V_CAL_LABELS
+                              WHERE AGENT_ID = :AGENT_ID GROUP BY 1)));
+END;
+$$;
+
+-- Calibrates the active (latest non-retired) judge for each Tier B metric, or only METRIC when given:
+--   1. score any labeled trace the judge has not scored yet ({{fw}}.SCORE_TRACES with explicit ids)
+--   2. copy predictions -> CAL_PREDICTIONS
+--   3. holdout metrics: quadratic-weighted kappa over the 4 bands, exact-band agreement, Spearman, MAE, bias
+--   4. gate -> FROZEN (previous frozen version of the metric is RETIRED) or stays CANDIDATE, result -> CAL_RESULTS
+CREATE OR REPLACE PROCEDURE {{fw}}.CALIBRATE(AGENT_ID STRING, METRIC STRING DEFAULT NULL, SCORE_MISSING BOOLEAN DEFAULT TRUE)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'run'
+EXECUTE AS CALLER
+AS
+$$
+import json
+
+BANDS = [0.0, 1 / 3, 2 / 3, 1.0]
+
+def band(x):
+    return min(range(len(BANDS)), key=lambda i: abs(BANDS[i] - float(x)))
+
+def weighted_kappa(a, b, k=len(BANDS)):
+    n = len(a)
+    if n == 0:
+        return None
+    obs = [[0.0] * k for _ in range(k)]
+    for x, y in zip(a, b):
+        obs[x][y] += 1
+    ha = [sum(obs[i]) for i in range(k)]
+    hb = [sum(obs[i][j] for i in range(k)) for j in range(k)]
+    num = den = 0.0
+    for i in range(k):
+        for j in range(k):
+            w = ((i - j) ** 2) / ((k - 1) ** 2)
+            num += w * obs[i][j]
+            den += w * ha[i] * hb[j] / n
+    if den == 0:
+        return 1.0 if num == 0 else 0.0
+    return 1 - num / den
+
+def ranks(v):
+    order = sorted(range(len(v)), key=lambda i: v[i])
+    r = [0.0] * len(v)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and v[order[j + 1]] == v[order[i]]:
+            j += 1
+        for t in range(i, j + 1):
+            r[order[t]] = (i + j) / 2 + 1
+        i = j + 1
+    return r
+
+def spearman(a, b):
+    if len(a) < 3:
+        return None
+    ra, rb = ranks(a), ranks(b)
+    ma, mb = sum(ra) / len(ra), sum(rb) / len(rb)
+    cov = sum((x - ma) * (y - mb) for x, y in zip(ra, rb))
+    va = sum((x - ma) ** 2 for x in ra) ** 0.5
+    vb = sum((y - mb) ** 2 for y in rb) ** 0.5
+    return None if va == 0 or vb == 0 else cov / (va * vb)
+
+def setting(session, agent_id, key, default):
+    r = session.sql("SELECT VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ? AND KEY = ?", params=[agent_id, key]).collect()
+    return json.loads(r[0][0]) if r and r[0][0] is not None else default
+
+def run(session, agent_id, metric, score_missing):
+    session.sql("USE DATABASE {{db}}").collect()
+    kmin = float(setting(session, agent_id, "freeze_kappa", 0.6))
+    amin = float(setting(session, agent_id, "freeze_band_agreement", 0.6))
+    nmin = int(setting(session, agent_id, "min_cal_labels", 10))
+    session.call("{{fw}}.SEED_CAL_LABELS", agent_id)
+    judges = session.sql("SELECT JUDGE_VERSION_ID, METRIC, STATUS FROM {{fw}}.V_ACTIVE_JUDGES WHERE AGENT_ID = ? AND TIER = 'B'",
+                         params=[agent_id]).collect()
+    if metric:
+        judges = [j for j in judges if j["METRIC"] == metric]
+    report = {}
+    for j in judges:
+        jv, m = j["JUDGE_VERSION_ID"], j["METRIC"]
+        labels = session.sql("SELECT LABEL_ID, REQUEST_ID, LABEL_SCORE, LABEL_SOURCE, SPLIT FROM {{fw}}.V_CAL_LABELS "
+                             "WHERE AGENT_ID = ? AND METRIC = ?", params=[agent_id, m]).collect()
+        if not labels:
+            report[jv] = {"status": j["STATUS"], "verdict": "no labels yet (needs human labels)"}
+            session.sql("""INSERT INTO {{fw}}.CAL_RESULTS (AGENT_ID, JUDGE_VERSION_ID, METRIC, N_TRAIN, N_HOLDOUT, PASSED, STATUS_AFTER, VERDICT)
+                           VALUES (?, ?, ?, 0, 0, FALSE, ?, 'no labels')""", params=[agent_id, jv, m, j["STATUS"]]).collect()
+            continue
+        if score_missing:
+            missing = [r[0] for r in session.sql(
+                "SELECT l.REQUEST_ID FROM {{fw}}.V_CAL_LABELS l WHERE l.AGENT_ID = ? AND l.METRIC = ? AND NOT EXISTS "
+                "(SELECT 1 FROM {{fw}}.SCORES s WHERE s.AGENT_ID = l.AGENT_ID AND s.REQUEST_ID = l.REQUEST_ID AND s.JUDGE_VERSION_ID = ?)",
+                params=[agent_id, m, jv]).collect()]
+            for i in range(0, len(missing), 50):
+                chunk = missing[i:i + 50]
+                session.call("{{fw}}.SCORE_TRACES", agent_id, len(chunk), chunk, [m])
+        session.sql("""MERGE INTO {{fw}}.CAL_PREDICTIONS t USING (
+                SELECT l.LABEL_ID, s.SCORE, l.LABEL_SCORE, l.SPLIT, s.REASON FROM {{fw}}.V_CAL_LABELS l
+                JOIN {{fw}}.SCORES s ON s.AGENT_ID = l.AGENT_ID AND s.REQUEST_ID = l.REQUEST_ID AND s.JUDGE_VERSION_ID = ?
+                WHERE l.AGENT_ID = ? AND l.METRIC = ?) s
+            ON t.AGENT_ID = ? AND t.JUDGE_VERSION_ID = ? AND t.LABEL_ID = s.LABEL_ID
+            WHEN MATCHED THEN UPDATE SET PRED_SCORE = s.SCORE, LABEL_SCORE = s.LABEL_SCORE, SPLIT = s.SPLIT, REASON = s.REASON,
+                 PREDICTED_AT = CURRENT_TIMESTAMP()
+            WHEN NOT MATCHED THEN INSERT (AGENT_ID, JUDGE_VERSION_ID, LABEL_ID, PRED_SCORE, LABEL_SCORE, SPLIT, REASON)
+                 VALUES (?, ?, s.LABEL_ID, s.SCORE, s.LABEL_SCORE, s.SPLIT, s.REASON)""",
+            params=[jv, agent_id, m, agent_id, jv, agent_id, jv]).collect()
+        rows = session.sql("""SELECT p.LABEL_ID, p.PRED_SCORE, p.LABEL_SCORE, p.SPLIT, l.LABEL_SOURCE, l.REQUEST_ID
+                              FROM {{fw}}.CAL_PREDICTIONS p JOIN {{fw}}.V_CAL_LABELS l ON l.AGENT_ID = p.AGENT_ID AND l.LABEL_ID = p.LABEL_ID
+                              WHERE p.AGENT_ID = ? AND p.JUDGE_VERSION_ID = ? AND p.PRED_SCORE IS NOT NULL""",
+                           params=[agent_id, jv]).collect()
+        hold = [r for r in rows if r["SPLIT"] == "HOLDOUT"]
+        n_train = len(rows) - len(hold)
+        h = [float(r["LABEL_SCORE"]) for r in hold]
+        p = [float(r["PRED_SCORE"]) for r in hold]
+        kappa = weighted_kappa([band(x) for x in h], [band(x) for x in p])
+        agree = (sum(1 for x, y in zip(h, p) if band(x) == band(y)) / len(h)) if h else None
+        rho = spearman(h, p)
+        mae = (sum(abs(x - y) for x, y in zip(h, p)) / len(h)) if h else None
+        bias = (sum(y - x for x, y in zip(h, p)) / len(h)) if h else None
+        sources = {}
+        for r in rows:
+            sources[r["LABEL_SOURCE"]] = sources.get(r["LABEL_SOURCE"], 0) + 1
+        enough = len(hold) >= nmin
+        passed = bool(enough and kappa is not None and agree is not None and kappa >= kmin and agree >= amin)
+        if not enough:
+            verdict = f"insufficient holdout labels ({len(hold)} < {nmin})"
+        elif passed:
+            verdict = f"PASS kappa {kappa:.2f} >= {kmin}, band agreement {agree:.0%} >= {amin:.0%}"
+        else:
+            verdict = f"FAIL kappa {kappa:.2f} (min {kmin}), band agreement {agree:.0%} (min {amin:.0%})"
+        dis = sorted([(abs(float(r["LABEL_SCORE"]) - float(r["PRED_SCORE"])), r["REQUEST_ID"], float(r["LABEL_SCORE"]),
+                       float(r["PRED_SCORE"]), r["LABEL_SOURCE"]) for r in hold
+                      if band(r["LABEL_SCORE"]) != band(r["PRED_SCORE"])], reverse=True)[:10]
+        top = [{"request_id": d[1], "label": d[2], "judge": d[3], "source": d[4]} for d in dis]
+        status_after = j["STATUS"]
+        cal = {"kappa": kappa, "band_agreement": agree, "spearman": rho, "mae": mae, "bias": bias,
+               "n_holdout": len(hold), "n_train": n_train, "label_sources": sources, "pass": passed, "verdict": verdict,
+               "gate": {"kappa": kmin, "band_agreement": amin, "min_labels": nmin}}
+        if passed and j["STATUS"] != "FROZEN":
+            session.sql("UPDATE {{fw}}.JUDGE_VERSIONS SET STATUS = 'RETIRED' WHERE AGENT_ID = ? AND METRIC = ? AND STATUS = 'FROZEN' "
+                        "AND JUDGE_VERSION_ID <> ?", params=[agent_id, m, jv]).collect()
+            status_after = "FROZEN"
+        elif not passed and j["STATUS"] == "FROZEN":
+            status_after = "FROZEN"          # never silently unfreeze; a regression is reported, humans decide
+            cal["warning"] = "frozen judge no longer passes the gate on current labels"
+        session.sql("UPDATE {{fw}}.JUDGE_VERSIONS SET CALIBRATION = PARSE_JSON(?), STATUS = ?, "
+                    "FROZEN_AT = IFF(? = 'FROZEN' AND FROZEN_AT IS NULL, CURRENT_TIMESTAMP(), FROZEN_AT) "
+                    "WHERE AGENT_ID = ? AND JUDGE_VERSION_ID = ?",
+                    params=[json.dumps(cal), status_after, status_after, agent_id, jv]).collect()
+        session.sql("""INSERT INTO {{fw}}.CAL_RESULTS (AGENT_ID, JUDGE_VERSION_ID, METRIC, N_TRAIN, N_HOLDOUT, KAPPA, BAND_AGREEMENT,
+                         SPEARMAN, MAE, BIAS, LABEL_SOURCES, PASSED, STATUS_AFTER, VERDICT, TOP_DISAGREEMENTS)
+                       SELECT ?, ?, ?, ?, ?, TRY_TO_DOUBLE(?), TRY_TO_DOUBLE(?), TRY_TO_DOUBLE(?), TRY_TO_DOUBLE(?),
+                              TRY_TO_DOUBLE(?), PARSE_JSON(?), ?, ?, ?, PARSE_JSON(?)""",
+                    params=[agent_id, jv, m, n_train, len(hold), *[("" if x is None else str(x)) for x in (kappa, agree, rho, mae, bias)],
+                            json.dumps(sources),
+                            passed, status_after, verdict, json.dumps(top)]).collect()
+        report[jv] = {"status": status_after, **{k: cal[k] for k in ("kappa", "band_agreement", "spearman", "mae", "n_holdout", "verdict")}}
+    return report
+$$;
+
+-- Labels stored before the 4-band switch: re-snap from the raw built-in score (idempotent).
+UPDATE {{fw}}.CAL_LABELS SET LABEL_SCORE = ROUND(ROUND(SOURCE_DETAIL:raw::FLOAT * 3) / 3, 2)
+WHERE LABEL_SOURCE = 'TIER_A' AND SOURCE_DETAIL:raw IS NOT NULL AND LABEL_SCORE NOT IN (0, 0.33, 0.67, 1);
+
+------------------------------------------------------------------------------------------------ prompt optimization
+-- AI Function Studio alignment: the app wraps a judge version as an AI function ({{fw}}.JF_<metric>), builds train /
+-- holdout datasets from CAL_LABELS, and runs an AI_FUNCTION_OPTIMIZATION experiment (GEPA, prompt only, judge model
+-- pinned) scored by JUDGE_AGREEMENT. The winning prompt comes back as a new CANDIDATE version only when a human picks it.
+CREATE TABLE IF NOT EXISTS {{fw}}.OPTIMIZATIONS (
+    AGENT_ID         STRING NOT NULL,
+    EXPERIMENT       STRING NOT NULL,          -- fully qualified experiment name
+    METRIC           STRING NOT NULL,
+    JUDGE_VERSION_ID STRING NOT NULL,          -- seed version
+    FUNCTION_NAME    STRING,
+    ARGS             ARRAY,                    -- function argument -> placeholder order
+    N_TRAIN          NUMBER,
+    N_HOLDOUT        NUMBER,
+    BUDGET           STRING,
+    STATUS           STRING DEFAULT 'RUNNING', -- RUNNING | FINISHED | FAILED | APPLIED
+    RESULT           VARIANT,                  -- seed vs candidates: scores, prompts
+    NEW_VERSION      STRING,
+    STARTED_AT       TIMESTAMP_LTZ DEFAULT CURRENT_TIMESTAMP(),
+    FINISHED_AT      TIMESTAMP_LTZ,
+    PRIMARY KEY (AGENT_ID, EXPERIMENT)
+);
+
+-- Deterministic agreement metric (studio custom metrics must not call LLMs): 1 = same band, 0.5 = one band apart,
+-- 0 = further; the feedback names the direction of the miss, which is what drives the GEPA reflection step.
+CREATE OR REPLACE FUNCTION {{fw}}.JUDGE_AGREEMENT(EXPECTED VARCHAR, PREDICTED VARCHAR)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.12'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'evaluate'
+AS $$
+import ast, json, re
+
+BANDS = [0.0, 1 / 3, 2 / 3, 1.0]
+
+def _load(text):
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        return text
+    for f in (json.loads, ast.literal_eval):
+        try:
+            return f(text)
+        except Exception:
+            pass
+    return text
+
+def _find(v, key):
+    # AI_COMPLETE output shapes differ (bare object, structured_output wrapper); find the first `key` anywhere.
+    if isinstance(v, dict):
+        if key in v:
+            return v[key]
+        for x in v.values():
+            r = _find(x, key)
+            if r is not None:
+                return r
+    if isinstance(v, list):
+        for x in v:
+            r = _find(x, key)
+            if r is not None:
+                return r
+    return None
+
+def _num(v):
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = _find(v, "score")
+    if s is None and isinstance(v, str):
+        m = re.search(r'"score"\s*:\s*(-?\d+(?:\.\d+)?)', v) or re.search(r"-?\d+(?:\.\d+)?", v)
+        s = m.group(1) if m and m.groups() else (m.group() if m else None)
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return None
+
+def _band(x):
+    return min(range(len(BANDS)), key=lambda i: abs(BANDS[i] - x))
+
+def evaluate(expected, predicted):
+    exp = _num(_load(expected))
+    pv = _load(predicted)
+    pred = _num(pv)
+    if exp is None or pred is None:
+        return {"score": 0.0, "feedback": "Could not read a score from the expected label or the judge output"}
+    d = _band(pred) - _band(exp)
+    reason = _find(pv, "reason") or ""
+    if d == 0:
+        return {"score": 1.0, "feedback": f"Judge matched the label {round(exp, 2)}."}
+    direction = "too lenient" if d > 0 else "too strict"
+    return {"score": 0.5 if abs(d) == 1 else 0.0,
+            "feedback": f"Judge was {direction}: gave {round(pred, 2)} where the label is {round(exp, 2)}. Judge reason: {reason}"}
+$$;
+
+-- V2 (new experiments): continuous per-row score 1 - |judge - label| on the judge's raw number (clamped to 0..1), so
+-- the experiment's score is exactly 1 - MAE on its rows. Same band = 1, one band off ~0.67, two ~0.33, three = 0.
+-- Feedback keeps the direction and adds the distance in bands; GEPA's reflection step reads it.
+CREATE OR REPLACE FUNCTION {{fw}}.JUDGE_AGREEMENT_V2(EXPECTED VARCHAR, PREDICTED VARCHAR)
+RETURNS VARIANT
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.12'
+PACKAGES = ('snowflake-snowpark-python')
+HANDLER = 'evaluate'
+AS $$
+import ast, json, re
+
+def _load(text):
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        return text
+    for f in (json.loads, ast.literal_eval):
+        try:
+            return f(text)
+        except Exception:
+            pass
+    return text
+
+def _find(v, key):
+    if isinstance(v, dict):
+        if key in v:
+            return v[key]
+        for x in v.values():
+            r = _find(x, key)
+            if r is not None:
+                return r
+    if isinstance(v, list):
+        for x in v:
+            r = _find(x, key)
+            if r is not None:
+                return r
+    return None
+
+def _num(v):
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = _find(v, "score")
+    if s is None and isinstance(v, str):
+        m = re.search(r'"score"\s*:\s*(-?\d+(?:\.\d+)?)', v) or re.search(r"-?\d+(?:\.\d+)?", v)
+        s = m.group(1) if m and m.groups() else (m.group() if m else None)
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return None
+
+def evaluate(expected, predicted):
+    exp = _num(_load(expected))
+    pv = _load(predicted)
+    pred = _num(pv)
+    if exp is None or pred is None:
+        return {"score": 0.0, "feedback": "Could not read a score from the expected label or the judge output"}
+    pred = min(1.0, max(0.0, pred))
+    d = pred - exp
+    score = round(1.0 - abs(d), 4)
+    reason = _find(pv, "reason") or ""
+    if abs(d) < 0.01:
+        return {"score": 1.0, "feedback": f"Judge matched the label {round(exp, 2)}."}
+    bands = round(abs(d) * 3, 1)
+    direction = "too lenient" if d > 0 else "too strict"
+    return {"score": score,
+            "feedback": f"Judge was {direction} by {bands:g} band{'s' if bands != 1 else ''}: gave {round(pred, 2)} where the label is {round(exp, 2)}. Judge reason: {reason}"}
+$$;
+
+-- Which agreement UDF an optimization experiment was scored with (NULL = the original JUDGE_AGREEMENT, 1 / 0.5 / 0 steps).
+ALTER TABLE {{fw}}.OPTIMIZATIONS ADD COLUMN IF NOT EXISTS METRIC_UDF STRING;

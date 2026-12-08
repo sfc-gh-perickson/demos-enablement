@@ -1,0 +1,17 @@
+# docker compose up --build   ->  http://localhost:9000
+# Uses a connection from your ~/.snowflake/connections.toml (mounted read-only). Browser SSO (externalbrowser) cannot
+# open a browser from a container: use a programmatic access token, key-pair or password connection.
+services:
+  flywheel:
+    build: .
+    ports:
+      - "${PORT:-9000}:9000"
+    environment:
+      SNOWFLAKE_CONNECTION: ${SNOWFLAKE_CONNECTION:?set SNOWFLAKE_CONNECTION to a connection name in connections.toml}
+      FLYWHEEL_DB: ${FLYWHEEL_DB:?set FLYWHEEL_DB to the install database (where the agents live)}
+      FLYWHEEL_SCHEMA: ${FLYWHEEL_SCHEMA:-FLYWHEEL}
+      FLYWHEEL_WAREHOUSE: ${FLYWHEEL_WAREHOUSE:-FLYWHEEL_WH}
+      FLYWHEEL_ROLE: ${FLYWHEEL_ROLE:-}
+    volumes:
+      - ${HOME}/.snowflake:/home/flywheel/.snowflake:ro
+    restart: unless-stopped
