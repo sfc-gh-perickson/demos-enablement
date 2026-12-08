@@ -1,0 +1,13 @@
+[project]
+name = "strands-ai-gateway"
+version = "0.1.0"
+description = "Strands agents routed through Snowflake Cortex AI Gateway, with zero-setup observability"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "openai>=3.65.0",
+    "strands-agents[otel]>=1.69.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1",
+    "python-dotenv>=1.2.4",
+    "anthropic>=2.18.0",
+]

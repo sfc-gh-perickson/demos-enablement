@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Strands Agents on Snowflake: Gateway, Decisions, and Custom Models</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
+:root{--bg:#0F1B2D;--sidebar-bg:#1B2A4A;--primary:#29B5E8;--accent:#7C3AED;--text:#E2E8F0;--text-muted:#94A3B8;--card-bg:#162236;--border:#2D4A6F;--green:#10B981;--orange:#F59E0B;--red:#EF4444}
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);line-height:1.6;overflow-x:hidden}
+.progress-bar{position:fixed;top:0;left:0;height:3px;background:linear-gradient(90deg,var(--primary),var(--accent));z-index:1000;transition:width .1s}
+.sidebar{position:fixed;left:0;top:0;width:260px;height:100vh;background:var(--sidebar-bg);padding:2rem 1.5rem;overflow-y:auto;border-right:1px solid var(--border);z-index:100}
+.sidebar h2{font-size:1rem;font-weight:600;color:var(--primary);margin-bottom:1.5rem;text-transform:uppercase;letter-spacing:.05em}
+.sidebar a{display:block;color:var(--text-muted);text-decoration:none;padding:.5rem .75rem;border-radius:6px;font-size:.85rem;margin-bottom:.25rem;transition:all .2s}
+.sidebar a:hover,.sidebar a.active{color:var(--text);background:rgba(41,181,232,.1)}
+.sidebar a.active{border-left:3px solid var(--primary);padding-left:calc(.75rem - 3px)}
+.sidebar .nav-group{font-size:.7rem;color:var(--accent);text-transform:uppercase;letter-spacing:.08em;margin:1.25rem 0 .5rem .75rem}
+.main{margin-left:260px;padding:0}
+.slide{min-height:100vh;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:4rem 3rem;max-width:1200px;margin:0 auto}
+.slide h1{font-size:2.5rem;font-weight:700;margin-bottom:1rem;text-align:center;background:linear-gradient(135deg,var(--primary),var(--accent));-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text}
+.slide h2{font-size:1.75rem;font-weight:600;color:var(--text);margin-bottom:1.5rem;text-align:center}
+.slide h3{font-size:1.25rem;font-weight:500;color:var(--text-muted);margin-bottom:1rem}
+.slide p{font-size:1.1rem;color:var(--text-muted);max-width:760px;text-align:center}
+.stat-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:1.5rem;width:100%;margin:2rem 0}
+.stat-card{background:var(--card-bg);border:1px solid var(--border);border-radius:12px;padding:1.5rem;text-align:center}
+.stat-card .value{font-size:2rem;font-weight:700;color:var(--primary)}
+.stat-card .label{font-size:.85rem;color:var(--text-muted);margin-top:.5rem}
+.card-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1.5rem;width:100%;margin:2rem 0}
+.grid-2{grid-template-columns:repeat(2,1fr)}.grid-3{grid-template-columns:repeat(3,1fr)}.grid-4{grid-template-columns:repeat(4,1fr)}
+.card{background:var(--card-bg);border:1px solid var(--border);border-radius:12px;padding:1.5rem}
+.card h4{font-size:1rem;font-weight:600;color:var(--text);margin-bottom:.75rem}
+.card p{font-size:.9rem;color:var(--text-muted);text-align:left}
+.card ul li{font-size:.9rem!important;padding:.35rem 0 .35rem 1.25rem!important}
+table{width:100%;border-collapse:collapse;margin:2rem 0;font-size:.9rem}
+th{background:var(--card-bg);color:var(--primary);font-weight:600;padding:.75rem 1rem;text-align:left;border-bottom:2px solid var(--border)}
+td{padding:.75rem 1rem;border-bottom:1px solid var(--border);color:var(--text);vertical-align:top}
+tr:hover td{background:rgba(41,181,232,.05)}
+.bar-chart{width:100%;margin:1rem 0}
+.bar-row{display:flex;align-items:center;margin-bottom:.75rem}
+.bar-label{width:180px;font-size:.85rem;color:var(--text-muted);flex-shrink:0}
+.bar-track{flex:1;height:26px;background:var(--card-bg);border-radius:6px;overflow:hidden}
+.bar-fill{height:100%;background:linear-gradient(90deg,var(--primary),var(--accent));border-radius:6px}
+.bar-value{margin-left:.75rem;font-size:.85rem;font-weight:600;color:var(--text);min-width:50px}
+.highlight-box{background:rgba(41,181,232,.1);border:1px solid var(--primary);border-radius:12px;padding:1.5rem;margin:1.5rem 0;width:100%}
+.context-box{background:rgba(124,58,237,.1);border:1px solid var(--accent);border-radius:12px;padding:1.5rem;margin:1.5rem 0;width:100%}
+.warning-box{background:rgba(245,158,11,.1);border:1px solid var(--orange);border-radius:12px;padding:1.5rem;margin:1.5rem 0;width:100%}
+.badge-green{background:rgba(16,185,129,.15);color:var(--green);padding:.25rem .75rem;border-radius:99px;font-size:.8rem;font-weight:500;white-space:nowrap}
+.badge-orange{background:rgba(245,158,11,.15);color:var(--orange);padding:.25rem .75rem;border-radius:99px;font-size:.8rem;font-weight:500;white-space:nowrap}
+.badge-blue{background:rgba(41,181,232,.15);color:var(--primary);padding:.25rem .75rem;border-radius:99px;font-size:.8rem;font-weight:500;white-space:nowrap}
+.badge-purple{background:rgba(124,58,237,.15);color:var(--accent);padding:.25rem .75rem;border-radius:99px;font-size:.8rem;font-weight:500;white-space:nowrap}
+.score-high{color:var(--green);font-weight:600}.score-mid{color:var(--orange);font-weight:600}.score-low{color:var(--red);font-weight:600}
+.slide ul{list-style:none;width:100%;max-width:760px}
+.slide ul li{padding:.75rem 0 .75rem 1.5rem;position:relative;color:var(--text);font-size:1.05rem}
+.slide ul li::before{content:'';position:absolute;left:0;top:1.3rem;width:8px;height:8px;border-radius:50%;background:var(--primary)}
+.card ul li::before{top:.9rem}
+code,pre{font-family:'SF Mono',Menlo,monospace}
+code{background:rgba(41,181,232,.12);color:var(--primary);padding:.1rem .35rem;border-radius:4px;font-size:.85em}
+pre{background:#0A1322;border:1px solid var(--border);border-radius:10px;padding:1rem 1.25rem;font-size:.78rem;line-height:1.55;color:#CBD5E1;overflow-x:auto;width:100%;text-align:left}
+pre .c{color:#64748B}pre .k{color:#C084FC}pre .s{color:#86EFAC}
+
+/* Narrative slides */
+.diagram.journey{grid-template-columns:repeat(4,1fr);gap:1rem}
+.journey .step{padding:1rem;justify-content:flex-start}
+.journey .step .num{position:static;transform:none;margin-bottom:.6rem}
+.journey .step .need{display:block;margin-top:.6rem;font-size:.78rem;color:var(--orange);font-weight:600}
+.code-compare{display:grid;grid-template-columns:1fr 1fr;gap:1.5rem;width:100%;margin-top:1.75rem}
+.code-compare h4{font-size:.85rem;text-transform:uppercase;letter-spacing:.06em;margin-bottom:.5rem}
+.takeaway{display:flex;gap:1rem;align-items:flex-start}
+.takeaway .num{flex-shrink:0;width:2rem;height:2rem;border-radius:50%;background:linear-gradient(135deg,var(--primary),var(--accent));color:#fff;font-weight:700;display:flex;align-items:center;justify-content:center}
+/* HTML/CSS diagrams */
+.diagram{width:100%;display:grid;align-items:stretch;gap:0;margin:1.5rem 0}
+.arch{grid-template-columns:1fr 120px 1.25fr 100px 1fr}
+.zone{background:#13203A;border:1.5px solid #3E5F8A;border-radius:14px;padding:1.25rem;display:flex;flex-direction:column;gap:.75rem}
+.zone-title{font-size:.8rem;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:var(--primary);margin-bottom:.25rem}
+.zone.gw{border-color:var(--primary);background:#0F2A44}
+.zone.data{border-color:#9F6BFF;background:#1D1A44}
+.zone.data .zone-title{color:#C4A5FF}
+.node{background:#24395C;border:1px solid #5277A6;border-radius:10px;padding:.7rem .9rem;font-size:.88rem;font-weight:500;color:#F8FAFC}
+.node small{display:block;color:#C7D3E3;font-weight:400;font-size:.75rem;margin-top:.15rem}
+.node.decision{border:1.5px solid #9F6BFF;background:#2E2A5C}
+.node-row{display:grid;grid-template-columns:repeat(3,1fr);gap:.5rem}
+.node-row .node{text-align:center;padding:.6rem .3rem;font-size:.78rem;white-space:nowrap}
+.arrows{display:flex;flex-direction:column;justify-content:center;gap:1.25rem;padding:0 .4rem}
+.arrow{position:relative;height:2px;background:#CBD5E1}
+.arrow::after{content:'';position:absolute;right:-1px;top:-5px;border:6px solid transparent;border-left:8px solid #CBD5E1;border-right:0}
+.arrow.dashed{background:repeating-linear-gradient(90deg,#CBD5E1 0 6px,transparent 6px 11px)}
+.arrow-label{font-size:.7rem;color:#E2E8F0;text-align:center;margin-bottom:.3rem;font-family:'SF Mono',Menlo,monospace;line-height:1.2}
+.loop{grid-template-columns:repeat(4,1fr);gap:1rem 1.25rem}
+.step{position:relative;background:#24395C;border:1px solid #5277A6;color:#F8FAFC;font-weight:500;border-radius:12px;padding:1rem 1rem 1rem 3rem;font-size:.88rem;min-height:84px;display:flex;flex-direction:column;justify-content:center}
+.step small{color:#C7D3E3;font-weight:400;font-size:.78rem}
+.step .num{position:absolute;left:.85rem;top:50%;transform:translateY(-50%);width:1.6rem;height:1.6rem;border-radius:50%;background:linear-gradient(135deg,var(--primary),var(--accent));color:#fff;font-size:.8rem;font-weight:700;display:flex;align-items:center;justify-content:center}
+.step.gate{border:1.5px solid var(--orange);background:#3A3220}
+.loop-legend{display:flex;justify-content:center;gap:2rem;font-size:.9rem;color:#CBD5E1;margin-top:.5rem}
+.loop-legend b{color:var(--text)}
+@media (max-width:900px){.arch{grid-template-columns:1fr}.arrows{flex-direction:row;padding:.5rem 0}.loop{grid-template-columns:repeat(2,1fr)}}
+.optional-tag{display:inline-block;margin-bottom:1rem}
+.anim-fade{opacity:0;transform:translateY(20px);transition:opacity .6s ease,transform .6s ease}
+.anim-fade.visible{opacity:1;transform:translateY(0)}
+@media (max-width:900px){.sidebar{display:none}.main{margin-left:0}.stat-grid,.grid-3,.grid-4{grid-template-columns:repeat(2,1fr)}.grid-2{grid-template-columns:1fr}.slide{padding:2rem 1.5rem}}
+</style>
+</head>
+<body>
+<div class="progress-bar"></div>
+
+<nav class="sidebar">
+  <h2>Strands on Snowflake</h2>
+  <a href="#hero">Overview</a>
+  <a href="#journey">The Typical Journey</a>
+  <a href="#stack">The Agent Stack</a>
+  <a href="#compare">Compare &amp; Contrast</a>
+  <a href="#code">What Changes in Code</a>
+  <a href="#overhead">Maintenance Overhead</a>
+  <a href="#observability">Observability, Built In</a>
+  <a href="#routing">Routing with Decision</a>
+  <a href="#architecture">Reference Architecture</a>
+  <a href="#bridge">Routing → Custom Models</a>
+  <div class="nav-group">Optional: Go Further</div>
+  <a href="#go-further">Custom Models</a>
+  <a href="#when-finetune">When to Fine-Tune</a>
+  <a href="#training">Cortex Training</a>
+  <a href="#deploy">Deploy for Inference</a>
+  <a href="#loop">The Improvement Loop</a>
+  <div class="nav-group">Wrap-up</div>
+  <a href="#status">Availability</a>
+  <a href="#recap">Recap</a>
+  <a href="#closing">Next Steps</a>
+</nav>
+
+<main class="main">
+
+<!-- HERO -->
+<section class="slide" id="hero">
+  <h1>Strands Agents on Snowflake</h1>
+  <p>Keep the open-source agent harness. Let Cortex AI Gateway handle model access, routing decisions, and observability, with an optional path to your own fine-tuned models.</p>
+  <div class="stat-grid" style="margin-top:2.5rem">
+    <div class="stat-card anim-fade"><div class="value">1</div><div class="label">Endpoint for Claude, GPT, Llama &amp; more</div></div>
+    <div class="stat-card anim-fade"><div class="value">0</div><div class="label">Collectors or trace backends to run</div></div>
+    <div class="stat-card anim-fade"><div class="value">3</div><div class="label">Headers to turn requests into traced agent turns</div></div>
+    <div class="stat-card anim-fade"><div class="value">Optional</div><div class="label">Fine-tune &amp; serve open models with Cortex Training</div></div>
+  </div>
+</section>
+
+<!-- JOURNEY -->
+<section class="slide" id="journey">
+  <h2>The Typical Journey</h2>
+  <p>Most Strands projects start simply. Each new requirement then adds a piece of infrastructure that nobody planned to own.</p>
+  <div class="diagram journey anim-fade">
+    <div class="step"><span class="num">1</span>Prototype<small>One agent, one model provider, a few tools. It works.</small><span class="need">Needs: an API key</span></div>
+    <div class="step"><span class="num">2</span>A second model<small>A cheaper model for simple requests, or a different vendor for one task.</small><span class="need">Needs: another SDK, key, and routing logic</span></div>
+    <div class="step"><span class="num">3</span>"Why did it say that?"<small>A bad answer in production, and no trace of the turn.</small><span class="need">Needs: OTel, a collector, a trace backend</span></div>
+    <div class="step"><span class="num">4</span>Cost &amp; security review<small>Spend by team, prompt retention, who can call what.</small><span class="need">Needs: attribution, redaction, access control</span></div>
+  </div>
+  <div class="highlight-box anim-fade"><strong>The pattern:</strong> by step 4 the team owns more infrastructure than agent code. This deck is about moving steps 2–4 onto the platform while keeping Strands for step 1.</div>
+</section>
+
+<!-- STACK -->
+<section class="slide" id="stack">
+  <h2>What an Agent in Production Actually Needs</h2>
+  <p>Steps 2–4 of that journey, laid out. Strands covers the first box well; the rest is what you end up operating.</p>
+  <div class="card-grid grid-3">
+    <div class="card anim-fade"><h4>Agent harness</h4><p>Agent loop, tools, memory, multi-agent patterns. <strong>Strands handles this well</strong>, and it stays yours.</p></div>
+    <div class="card anim-fade"><h4>Model access</h4><p>Credentials, quotas, and SDKs for each provider, plus switching models without rewriting code.</p></div>
+    <div class="card anim-fade"><h4>Routing</h4><p>Sending each request to the cheapest model that can handle it, and falling back on errors.</p></div>
+    <div class="card anim-fade"><h4>Observability</h4><p>Traces, token usage, latency, errors, prompts, and per-agent and per-team attribution.</p></div>
+    <div class="card anim-fade"><h4>Governance</h4><p>Who can call which model, payload retention, budgets, and an off switch.</p></div>
+    <div class="card anim-fade"><h4>Customization <span class="badge-purple">optional</span></h4><p>Fine-tuning and serving a domain model when general-purpose models aren't enough.</p></div>
+  </div>
+</section>
+
+<!-- COMPARE -->
+<section class="slide" id="compare">
+  <h2>Compare &amp; Contrast</h2>
+  <div class="anim-fade" style="width:100%;overflow-x:auto">
+    <table>
+      <thead><tr><th style="width:22%">Concern</th><th>Strands, self-assembled</th><th>Strands → Cortex AI Gateway</th></tr></thead>
+      <tbody>
+        <tr><td>Model providers</td><td>One provider class and credential per vendor</td><td class="score-high">One OpenAI-compatible endpoint with one Snowflake identity</td></tr>
+        <tr><td>Model-call traces</td><td>OTel SDK, exporter, collector, and a backend (Jaeger, Langfuse, X-Ray...)</td><td class="score-high">Recorded by the gateway on every request</td></tr>
+        <tr><td>Turns &amp; conversations</td><td>Spans you emit and correlate yourself</td><td class="score-high"><code>traceparent</code> + conversation header + <code>baggage</code></td></tr>
+        <tr><td>Agent-loop &amp; tool spans</td><td>OTLP to your own backend</td><td class="score-high">Same Strands exporter, aimed at the gateway's OTLP endpoint</td></tr>
+        <tr><td>Prompt / response capture</td><td>Build it, store it, secure it</td><td class="score-high">Spec flag; kept in your account under RBAC, with per-user exclusions</td></tr>
+        <tr><td>Routing decision</td><td>An LLM prompted to output JSON</td><td class="score-high">Snowflake Decision: a typed choice with probabilities</td></tr>
+        <tr><td>Cost &amp; access</td><td>Tagging and dashboards for each provider</td><td class="score-high">Gateway cost management; <code>GRANT</code>/<code>REVOKE USAGE</code></td></tr>
+        <tr><td>Agent code changes</td><td>N/A</td><td>Point the model provider's base URL at the gateway</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- CODE -->
+<section class="slide" id="code">
+  <h2>What Changes in Your Code</h2>
+  <p>The agent, its tools, and its prompts stay the same. What changes is the model provider and three request headers.</p>
+  <div class="code-compare anim-fade">
+    <div>
+      <h4 style="color:var(--text-muted)">Before: direct to a provider</h4>
+<pre>model = OpenAIModel(
+    client_args={<span class="s">"api_key"</span>: VENDOR_KEY},
+    model_id=<span class="s">"gpt-5"</span>)
+
+agent = Agent(model=model, tools=[lookup_order, refund_policy])
+agent(<span class="s">"Can I still get a refund on A-1003?"</span>)
+
+<span class="c"># + OTel SDK, exporter, collector, backend for traces</span>
+<span class="c"># + a separate key and SDK per additional provider</span></pre>
+    </div>
+    <div>
+      <h4 style="color:var(--primary)">After: through Cortex AI Gateway</h4>
+<pre>model = GatewayModel(<span class="s">"claude-sonnet-4-6"</span>)  <span class="c"># base_url = gateway/v1</span>
+
+agent = Agent(model=model, tools=[lookup_order, refund_policy])
+<span class="k">with</span> agent_turn(TurnContext(conversation_id=<span class="s">"c-42"</span>,
+        agent_id=<span class="s">"support-agent"</span>, agent_name=<span class="s">"Support"</span>,
+        attributes={<span class="s">"team"</span>: <span class="s">"support"</span>})):
+    agent(<span class="s">"Can I still get a refund on A-1003?"</span>)
+
+<span class="c"># traced, attributed, and governed by the gateway</span></pre>
+    </div>
+  </div>
+  <div class="context-box anim-fade"><strong>Swapping models is a string change:</strong> <code>"claude-sonnet-4-6"</code>, <code>"openai-gpt-5.2"</code>, or any model the gateway exposes, all with the same identity and the same traces.</div>
+</section>
+
+<!-- OVERHEAD -->
+<section class="slide" id="overhead">
+  <h2>Maintenance Overhead: What You Stop Owning</h2>
+  <div class="card-grid grid-2">
+    <div class="card anim-fade">
+      <h4>Self-assembled: you run and patch</h4>
+      <ul>
+        <li>OTel collector deployment, scaling, and upgrades</li>
+        <li>Trace backend, storage, retention, and access control</li>
+        <li>Separate API keys, rotation, and rate limits for each provider</li>
+        <li>Redaction pipeline for prompts and responses</li>
+        <li>Cost attribution joins across vendor bills</li>
+        <li>Custom routing prompts and output parsers</li>
+      </ul>
+    </div>
+    <div class="card anim-fade">
+      <h4>On the gateway: you configure</h4>
+      <ul>
+        <li>One gateway specification (models, logging, payload capture)</li>
+        <li>Traces in an event table you query with SQL</li>
+        <li>Snowflake identities and PATs, governed by RBAC</li>
+        <li><code>exclude_tags</code> for users whose payloads aren't captured</li>
+        <li>Spend by user and team with built-in cost management</li>
+        <li>A <code>DecisionModel</code> class that calls <code>snowflake-decision</code></li>
+      </ul>
+    </div>
+  </div>
+  <div class="highlight-box anim-fade"><strong>Key point:</strong> Strands stays the harness. What moves to Snowflake is the infrastructure around it, which is the part that never ships features.</div>
+</section>
+
+<!-- OBSERVABILITY -->
+<section class="slide" id="observability">
+  <h2>Observability, Built In</h2>
+  <p>Two modes from the demo. Both land in <code>AGENT_TRACE_TABLE</code> and in Snowsight's AI Gateway Observability pages.</p>
+  <div class="card-grid grid-2">
+    <div class="card anim-fade">
+      <h4><span class="badge-blue">Mode A</span>&nbsp; Gateway only, no OTel in the app</h4>
+      <p>The gateway records one span per model call: model, input and output tokens, latency, status, and payload (if enabled). The app sends three headers so calls group into turns, conversations, and agents.</p>
+      <pre>traceparent: 00-&lt;trace&gt;-&lt;span&gt;-01
+x-snowflake-ai-gateway-conversation-id: demo-42
+baggage: gen_ai.agent.id=support-agent,team=support</pre>
+    </div>
+    <div class="card anim-fade">
+      <h4><span class="badge-purple">Mode B</span>&nbsp; Plus Strands' own spans</h4>
+      <p>Strands' built-in telemetry exports the agent loop, cycle, tool, and decision spans over OTLP <em>to the gateway</em>. They share <code>trace_id</code> with the gateway's spans, so one query shows both sides of a turn.</p>
+      <pre><span class="k">StrandsTelemetry</span>().setup_otlp_exporter(
+  endpoint=GATEWAY + <span class="s">"/telemetry/v1/traces"</span>,
+  headers={<span class="s">"Authorization"</span>: <span class="s">f"Bearer {PAT}"</span>})</pre>
+    </div>
+  </div>
+</section>
+
+<!-- ROUTING -->
+<section class="slide" id="routing">
+  <h2>Routing with Snowflake Decision</h2>
+  <p>Strands' <code>ModelRouter</code> + <code>ClassifierStrategy</code> asks one closed question: which candidate should handle this request? Snowflake Decision answers it with calibrated probabilities instead of free text.</p>
+  <div class="card-grid grid-2" style="align-items:start">
+    <div class="card anim-fade">
+      <h4>Selected-candidate probability per demo request</h4>
+      <div class="bar-chart">
+        <div class="bar-row"><div class="bar-label">"Status of A-1002?" → fast</div><div class="bar-track"><div class="bar-fill" style="width:96%"></div></div><div class="bar-value">0.96</div></div>
+        <div class="bar-row"><div class="bar-label">"Refund on A-1003?" → smart</div><div class="bar-track"><div class="bar-fill" style="width:70%"></div></div><div class="bar-value">0.70</div></div>
+        <div class="bar-row"><div class="bar-label">"Draft apology" → alt</div><div class="bar-track"><div class="bar-fill" style="width:94%"></div></div><div class="bar-value">0.94</div></div>
+      </div>
+      <p style="font-size:.8rem">Measured with <code>snowflake-decision</code> using the classifier's request shape. Answers below a confidence threshold come back as <code>Uncertain</code> and fall back to the default model.</p>
+    </div>
+    <div class="card anim-fade">
+      <h4>Plugging it into Strands</h4>
+<pre><span class="k">router</span> = ModelRouter([
+  RoutingCandidate(fast,  name=<span class="s">"fast"</span>,  description=<span class="s">"lookups"</span>),
+  RoutingCandidate(smart, name=<span class="s">"smart"</span>, description=<span class="s">"reasoning"</span>),
+  RoutingCandidate(alt,   name=<span class="s">"alt"</span>,   description=<span class="s">"drafting"</span>),
+], strategy=ClassifierStrategy(<span class="k">SnowflakeDecisionModel</span>()))
+
+agent = Agent(model=router, tools=[...])</pre>
+      <p>The decision call goes through the gateway's System One endpoint with the same turn headers, so it appears in the trace next to the model it chose.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ARCHITECTURE -->
+<section class="slide" id="architecture">
+  <h2>Reference Architecture</h2>
+  <div class="diagram arch anim-fade">
+    <div class="zone">
+      <div class="zone-title">Your app &middot; Strands</div>
+      <div class="node">Agent loop + tools<small>support-agent, ops-agent</small></div>
+      <div class="node">ModelRouter<small>ClassifierStrategy</small></div>
+      <div class="node">Turn headers<small>traceparent &middot; conversation &middot; baggage</small></div>
+    </div>
+    <div class="arrows">
+      <div><div class="arrow-label">/v1/systemone</div><div class="arrow"></div></div>
+      <div><div class="arrow-label">/v1/chat/<br>completions</div><div class="arrow"></div></div>
+      <div><div class="arrow-label">OTLP (optional)</div><div class="arrow dashed"></div></div>
+    </div>
+    <div class="zone gw">
+      <div class="zone-title">Cortex AI Gateway</div>
+      <div class="node decision">snowflake-decision<small>Picks a candidate, returns probabilities</small></div>
+      <div class="node-row">
+        <div class="node">claude-haiku<small>fast</small></div>
+        <div class="node">claude-sonnet<small>smart</small></div>
+        <div class="node">openai-gpt<small>alt</small></div>
+      </div>
+      <div class="node">Governance<small>RBAC &middot; payload capture &middot; cost management</small></div>
+    </div>
+    <div class="arrows">
+      <div><div class="arrow-label">every request</div><div class="arrow"></div></div>
+    </div>
+    <div class="zone data">
+      <div class="zone-title">Your Snowflake account</div>
+      <div class="node">AGENT_TRACE_TABLE<small>gateway + client spans, joined by trace_id</small></div>
+      <div class="node">Snowsight Observability<small>traces, conversations, trace analytics</small></div>
+      <div class="node">SQL<small>attribution by agent, team, model</small></div>
+    </div>
+  </div>
+</section>
+
+<!-- BRIDGE -->
+<section class="slide" id="bridge">
+  <h2>From Routing to Custom Models</h2>
+  <p>Once agents run through the gateway with a router in front, two things are already in place that make a custom model easy to add later.</p>
+  <div class="card-grid grid-2">
+    <div class="card anim-fade"><h4>The router makes a new model one more option</h4><p>A fine-tuned model is just another <code>RoutingCandidate</code> with a description. Snowflake Decision sends it only the requests it's good at, and nothing in the agent code changes.</p></div>
+    <div class="card anim-fade"><h4>Gateway traces are your training data</h4><p>With payload capture on, real prompts and responses from production are already in your account, tagged by agent and team and ready to curate.</p></div>
+  </div>
+  <div class="highlight-box anim-fade"><strong>The rest of this deck is optional.</strong> Use it when one high-volume task is too costly, too slow, or not accurate enough on hosted models. Otherwise, skip ahead to Availability.</div>
+</section>
+
+<!-- OPTIONAL DIVIDER -->
+<section class="slide" id="go-further">
+  <span class="badge-purple optional-tag">Optional: go further</span>
+  <h1>Bring Your Own Model</h1>
+  <p>Fine-tune an open-weight model on your own data, serve it, and route to it from the same Strands agent, without running GPU infrastructure.</p>
+</section>
+
+<!-- WHEN TO FINE-TUNE -->
+<section class="slide" id="when-finetune">
+  <span class="badge-purple optional-tag">Optional</span>
+  <h2>When Fine-Tuning Is Worth It</h2>
+  <div class="card-grid grid-2">
+    <div class="card anim-fade">
+      <h4><span class="badge-green">Good fit</span></h4>
+      <ul>
+        <li>A narrow, repeated task at high volume (classification, extraction, a domain tool-calling pattern)</li>
+        <li>A frontier model works, but cost or latency doesn't at scale</li>
+        <li>You already have labeled examples, or gateway traces you can turn into them</li>
+        <li>Domain vocabulary or format that prompting doesn't reliably fix</li>
+      </ul>
+    </div>
+    <div class="card anim-fade">
+      <h4><span class="badge-orange">Try these first</span></h4>
+      <ul>
+        <li>Better prompts, tools, or retrieval</li>
+        <li>Routing simple requests to a smaller hosted model</li>
+        <li>Snowflake Decision for closed-choice steps</li>
+        <li>Evaluations to show there's a quality gap before training to close it</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- TRAINING -->
+<section class="slide" id="training">
+  <span class="badge-purple optional-tag">Optional &middot; Preview</span>
+  <h2>Cortex Training: Serverless Fine-Tuning</h2>
+  <p>Your training script runs on a laptop or CPU VM. Snowflake runs forward and backward passes, optimizer steps, and generation on managed GPUs.</p>
+  <div class="card-grid grid-4">
+    <div class="card anim-fade"><h4>Open-weight models</h4><p>A curated catalog (for example <code>Qwen/Qwen3-8B</code>), with LoRA or full-parameter training.</p></div>
+    <div class="card anim-fade"><h4>SFT &amp; RL</h4><p>Low-level client APIs, or integrations with frameworks such as VeRL, SkyRL, and Unsloth.</p></div>
+    <div class="card anim-fade"><h4>Data stays put</h4><p>Train from Snowflake tables, internal stages, or S3 through external stages.</p></div>
+    <div class="card anim-fade"><h4>Tracked &amp; metered</h4><p>Every job gets an ML Experiments run with checkpoints. GPU time is billed per second.</p></div>
+  </div>
+<pre class="anim-fade"><span class="k">job</span> = client.create_job(sub_jobs=[SubJobConfig.training_job(
+    model_name=<span class="s">"Qwen/Qwen3-8B"</span>, optimizer={<span class="s">"type"</span>: <span class="s">"adamw"</span>, <span class="s">"lr"</span>: 1e-5}, n_gpus=2)])
+<span class="k">for</span> batch <span class="k">in</span> dataloader:                       <span class="c"># loop runs locally; GPU work runs on Snowflake</span>
+    client.poll_request(job, client.forward_backward(job, serialize_forward_backward_args(kwargs=batch)))
+    client.poll_request(job, client.step(job, learning_rate=1e-5))
+ckpt = client.poll_request(job, client.save(job, checkpoint_type=<span class="s">"weights-only"</span>))</pre>
+</section>
+
+<!-- DEPLOY -->
+<section class="slide" id="deploy">
+  <span class="badge-purple optional-tag">Optional &middot; Preview</span>
+  <h2>Deploy for Inference and Use It from Strands</h2>
+  <p>A model deployment serves a checkpoint through an OpenAI-compatible chat completions endpoint. Strands' OpenAI provider calls it as is, so the fine-tuned model can become one more router candidate.</p>
+  <div class="card-grid grid-2" style="align-items:start">
+    <div class="card anim-fade">
+      <h4>1 · Deploy the checkpoint</h4>
+<pre>dep = client.create_model_deployment({
+  <span class="s">"deployment"</span>: {<span class="s">"class"</span>: <span class="s">"EVALUATION"</span>, <span class="s">"min_replicas"</span>: 1,
+                 <span class="s">"gpus_per_replica"</span>: 1, <span class="s">"gpu_type"</span>: <span class="s">"H200"</span>},
+  <span class="s">"source"</span>: {<span class="s">"type"</span>: <span class="s">"checkpoint"</span>, <span class="s">"job_id"</span>: job,
+             <span class="s">"checkpoint_id"</span>: ckpt[<span class="s">"checkpoint_id"</span>]},
+  <span class="s">"inference"</span>: {<span class="s">"max_seq_len"</span>: 2048}})[<span class="s">"deployment"</span>]
+base_url = client.wait_for_model_deployment(dep)[<span class="s">"base_url"</span>]</pre>
+    </div>
+    <div class="card anim-fade">
+      <h4>2 · Add it as a routing candidate</h4>
+<pre>tuned = OpenAIModel(model_id=dep, client_args={
+  <span class="s">"base_url"</span>: base_url, <span class="s">"api_key"</span>: PAT,
+  <span class="s">"default_headers"</span>: {<span class="s">"X-Snowflake-Authorization-Token-Type"</span>:
+                      <span class="s">"PROGRAMMATIC_ACCESS_TOKEN"</span>}},
+  params={<span class="s">"max_completion_tokens"</span>: 512})
+
+RoutingCandidate(tuned, name=<span class="s">"refunds-specialist"</span>,
+  description=<span class="s">"Fine-tuned on refund-policy cases"</span>)</pre>
+    </div>
+  </div>
+  <div class="warning-box anim-fade"><strong>Plan for it:</strong> a deployment holds its GPUs until you drop it. Size <code>min_replicas</code> to your traffic and drop evaluation deployments when you're done. Today, calls to a deployment go to its own endpoint rather than through the gateway (see Availability).</div>
+</section>
+
+<!-- LOOP -->
+<section class="slide" id="loop">
+  <span class="badge-purple optional-tag">Optional</span>
+  <h2>The Improvement Loop</h2>
+  <p>The traces the gateway already collects are the raw material for the next model.</p>
+  <div class="diagram loop anim-fade">
+    <div class="step"><span class="num">1</span>Strands agents via the gateway<small>Production traffic, routed by Decision</small></div>
+    <div class="step"><span class="num">2</span>Gateway traces + payloads<small>Already in your account</small></div>
+    <div class="step"><span class="num">3</span>Curate a dataset<small>Filter, label, and review in Snowflake</small></div>
+    <div class="step"><span class="num">4</span>Cortex Training<small>SFT or RL on an open-weight model</small></div>
+    <div class="step"><span class="num">8</span>Add as a router candidate<small>Decision starts routing traffic to it</small></div>
+    <div class="step gate"><span class="num">7</span>Evaluate vs. current model<small>Gate: same eval set, plain metrics</small></div>
+    <div class="step"><span class="num">6</span>Model deployment<small>OpenAI-compatible endpoint</small></div>
+    <div class="step"><span class="num">5</span>Checkpoint<small>Tracked in ML Experiments</small></div>
+  </div>
+  <div class="loop-legend anim-fade"><span><b>Wins</b> → step 8, then back to step 1</span><span><b>Loses</b> → back to step 3</span></div>
+</section>
+
+<!-- STATUS -->
+<section class="slide" id="status">
+  <h2>Availability Today</h2>
+  <div class="anim-fade" style="width:100%;overflow-x:auto">
+    <table>
+      <thead><tr><th>Capability</th><th>Status</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td>Cortex AI Gateway inference &amp; observability</td><td><span class="badge-green">Available</span></td><td>OpenAI, Anthropic, and Responses formats; traces in <code>AGENT_TRACE_TABLE</code></td></tr>
+        <tr><td>Client OTLP telemetry to the gateway</td><td><span class="badge-green">Available</span></td><td>Enabled with <code>enable_client_telemetry</code> in the gateway spec</td></tr>
+        <tr><td>Trace analytics in Snowsight</td><td><span class="badge-orange">Preview</span></td><td>Charts for usage, reliability, tool calls, and sessions</td></tr>
+        <tr><td>Snowflake Decision via gateway <code>/v1/systemone</code></td><td><span class="badge-orange">Public Preview</span></td><td>Also available in SQL through <code>AI_COMPLETE</code></td></tr>
+        <tr><td>Strands <code>ModelRouter</code> / decision models</td><td><span class="badge-orange">Provisional API</span></td><td>Open-source SDK; the API may change</td></tr>
+        <tr><td>Cortex Training &amp; model deployments</td><td><span class="badge-orange">Preview</span></td><td>Commercial AWS regions; inference being enabled account by account</td></tr>
+        <tr><td>Fine-tuned deployments behind the gateway</td><td><span class="badge-blue">Target state</span></td><td>Today a deployment has its own endpoint and access model</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- RECAP -->
+<section class="slide" id="recap">
+  <h2>Recap</h2>
+  <div class="card-grid grid-3">
+    <div class="card anim-fade takeaway"><span class="num">1</span><div><h4>Keep Strands</h4><p>The harness, tools, and agent patterns stay open source and stay yours.</p></div></div>
+    <div class="card anim-fade takeaway"><span class="num">2</span><div><h4>Move the plumbing</h4><p>Model access, traces, attribution, and governance come from the gateway. You configure them instead of operating them.</p></div></div>
+    <div class="card anim-fade takeaway"><span class="num">3</span><div><h4>Grow when you need to</h4><p>Decision-based routing today. A fine-tuned model as one more candidate if and when a task calls for it.</p></div></div>
+  </div>
+</section>
+
+<!-- CLOSING -->
+<section class="slide" id="closing">
+  <h2>Next Steps</h2>
+  <div class="card-grid grid-3">
+    <div class="card anim-fade"><h4>1 · Point Strands at the gateway</h4><p>Change the model provider's base URL, send the three turn headers, and look at your first traces in Snowsight.</p></div>
+    <div class="card anim-fade"><h4>2 · Route with Decision</h4><p>Replace prompt-based routing with <code>snowflake-decision</code>, then compare token spend by model before and after.</p></div>
+    <div class="card anim-fade"><h4>3 · <span class="badge-purple">Optional</span> Pilot a tuned model</h4><p>Pick one high-volume task, build a dataset from gateway traces, and run one Cortex Training job to compare against your current model.</p></div>
+  </div>
+</section>
+
+</main>
+
+<script>
+const progressBar = document.querySelector('.progress-bar');
+window.addEventListener('scroll', () => {
+  const docHeight = document.documentElement.scrollHeight - window.innerHeight;
+  progressBar.style.width = (window.scrollY / docHeight * 100) + '%';
+});
+const observer = new IntersectionObserver((entries) => {
+  entries.forEach(entry => { if (entry.isIntersecting) entry.target.classList.add('visible'); });
+}, { threshold: 0.1 });
+document.querySelectorAll('.anim-fade').forEach(el => observer.observe(el));
+const sections = document.querySelectorAll('.slide');
+const navLinks = document.querySelectorAll('.sidebar a');
+window.addEventListener('scroll', () => {
+  let current = '';
+  sections.forEach(section => { if (window.scrollY >= section.offsetTop - 200) current = section.getAttribute('id'); });
+  navLinks.forEach(link => link.classList.toggle('active', link.getAttribute('href') === '#' + current));
+});
+</script>
+</body>
+</html>
