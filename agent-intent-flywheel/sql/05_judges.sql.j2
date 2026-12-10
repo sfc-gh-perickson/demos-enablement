@@ -318,7 +318,7 @@ DECLARE
     model STRING;
     defaults ARRAY;
 BEGIN
-    USE DATABASE {{db}};
+    USE SCHEMA {{db}}.{{fw}};
     SELECT VALUE::STRING INTO :model FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = :AGENT_ID AND KEY = 'judge_model';
     defaults := COALESCE((SELECT ANY_VALUE(VALUE)::ARRAY FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = :AGENT_ID AND KEY = 'default_judges'),
                          ARRAY_CONSTRUCT('answer_correctness_rf', 'tool_selection_rf', 'tool_execution_rf'));
@@ -378,7 +378,7 @@ DECLARE
     parent STRING;
     model STRING;
 BEGIN
-    USE DATABASE {{db}};
+    USE SCHEMA {{db}}.{{fw}};
     SELECT COALESCE(MAX(VERSION_NO), 0), MAX_BY(JUDGE_VERSION_ID, VERSION_NO) INTO :n, :parent
       FROM {{fw}}.JUDGE_VERSIONS WHERE AGENT_ID = :AGENT_ID AND METRIC = :METRIC;
     SELECT VALUE::STRING INTO :model FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = :AGENT_ID AND KEY = 'judge_model';
@@ -409,7 +409,7 @@ $$
 import json
 {{ JUDGE_PY }}
 def run(session, agent_id, max_traces, request_ids, metrics, judge_version_ids=None):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     if judge_version_ids:
         judges = session.sql(
             "SELECT j.JUDGE_VERSION_ID, j.METRIC, j.MODEL, j.PROMPT, m.APPLIES_TO FROM {{fw}}.JUDGE_VERSIONS j "
@@ -475,7 +475,7 @@ import json
 {{ JUDGE_PY }}
 
 def run(session, agent_id, prompt, request_ids):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     ids = [str(r) for r in (request_ids or [])][:20]
     if not ids:
         return {"results": [], "prompt_example": None}

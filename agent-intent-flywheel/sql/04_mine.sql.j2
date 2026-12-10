@@ -30,7 +30,7 @@ AS
 $$
 import json
 def run(session, AGENT_ID):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     low = session.sql("SELECT VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID=? AND KEY='low_band_threshold'", params=[AGENT_ID]).collect()
     low = float(json.loads(low[0]["VALUE"])) if low else 0.5
     cols = {r["COLUMN_NAME"] for r in session.sql(
@@ -66,7 +66,7 @@ AS
 $$
 import json, re
 def run(session, AGENT_ID):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     st = {r["KEY"]: json.loads(r["VALUE"]) for r in session.sql(
         "SELECT KEY, VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ?", params=[AGENT_ID]).collect()}
     emb_model = st.get("embed_model", "snowflake-arctic-embed-l-v2.0")
@@ -132,7 +132,7 @@ import pandas as pd
 from sklearn.cluster import AgglomerativeClustering
 
 def run(session, AGENT_ID):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     st = {r["KEY"]: json.loads(r["VALUE"]) for r in session.sql(
         "SELECT KEY, VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ?", params=[AGENT_ID]).collect()}
     sim_cut = float(st.get("cluster_threshold", 0.78))
@@ -184,7 +184,7 @@ JUDGE_SCHEMA = {"type": "object", "properties": {"score": {"type": "number"}, "c
     "required": ["score", "coherence", "distinctness", "usefulness", "verdict", "rationale"]}
 
 def run(session, AGENT_ID):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     st = {r["KEY"]: json.loads(r["VALUE"]) for r in session.sql(
         "SELECT KEY, VALUE FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = ?", params=[AGENT_ID]).collect()}
     model = st.get("draft_model", "claude-sonnet-4-6")
@@ -354,7 +354,7 @@ AS
 $$
 import json
 def run(session, AGENT_ID):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     out = {}
     for p in ("BUILD_DISCOVERY_POOL", "CLUSTER_DISCOVERY_POOL", "PROPOSE_CONCEPTS"):
         v = session.call(f"{{fw}}.{p}", AGENT_ID)
@@ -383,7 +383,7 @@ def slug(s):
     return re.sub(r"[^a-z0-9]+", "_", (s or "").lower()).strip("_")[:50]
 
 def run(session, AGENT_ID, PROPOSAL_ID, DECISION, EDITED_NAME, EDITED_DESCRIPTION, MERGE_INTO, COMMENT, REGISTER_BO, BO_DOMAIN):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     d = (DECISION or "").lower()
     if d not in ("approve", "reject", "merge"):
         raise ValueError("DECISION must be approve | reject | merge")

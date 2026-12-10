@@ -7,25 +7,25 @@
 # In the app the service identity (owner's rights) connects with its session token; Cortex Code runs in Snowflake.
 version: 2
 
-name: MY_DB_FLYWHEEL
-database: MY_DB                    # the install database, where the agents live (same as FLYWHEEL_DB below)
+name: TSI_AGENT_LAB_FLYWHEEL
+database: TSI_AGENT_LAB                    # the install database, where the agents live (same as FLYWHEEL_DB below)
 schema: FLYWHEEL                   # the flywheel schema (same as FLYWHEEL_SCHEMA below)
-query_warehouse: FLYWHEEL_WH
+query_warehouse: COMPUTE_WH
 runtime: python
 compute_resource: SERVERLESS
 # build_eai: PYPI_NPM_EAI          # if the account has no default build EAI: one that reaches pypi.org,
                                    # files.pythonhosted.org and registry.npmjs.org
 
-label: Agent Flywheel
+label: TSI_AGENT_LAB Flywheel
 description: Evaluate and improve Cortex Agents from their traces and evaluations
 
 environment_variables:
   - name: FLYWHEEL_DB
-    value: MY_DB
+    value: TSI_AGENT_LAB
   - name: FLYWHEEL_SCHEMA
     value: FLYWHEEL
   - name: FLYWHEEL_WAREHOUSE
-    value: FLYWHEEL_WH
+    value: COMPUTE_WH
 
 ignore:
   - .env*

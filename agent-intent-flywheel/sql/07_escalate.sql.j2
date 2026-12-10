@@ -93,7 +93,7 @@ def as_obj(v):
     return json.loads(v) if isinstance(v, str) else v
 
 def run(session, agent_id, max_items):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     frozen = session.sql("SELECT COUNT(*) FROM {{fw}}.JUDGE_VERSIONS WHERE AGENT_ID = ? AND STATUS = 'FROZEN'",
                          params=[agent_id]).collect()[0][0]
     if not frozen:
@@ -161,7 +161,7 @@ def as_obj(v):
     return json.loads(v) if isinstance(v, str) else v
 
 def run(session, agent_id, escalation_ids, note):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     rows = session.sql("""SELECT ESCALATION_ID, CONCEPT_ID, REQUEST_ID, DRAFT FROM {{fw}}.QUEUE
                           WHERE AGENT_ID = ? AND STATUS = 'proposed'
                             AND ESCALATION_ID IN (SELECT VALUE::STRING FROM TABLE(FLATTEN(PARSE_JSON(?))))""",
@@ -218,7 +218,7 @@ $$
 DECLARE
     n NUMBER;
 BEGIN
-    USE DATABASE {{db}};
+    USE SCHEMA {{db}}.{{fw}};
     UPDATE {{fw}}.QUEUE SET STATUS = 'rejected', REVIEWER = CURRENT_USER(), REVIEW_NOTE = :NOTE, REVIEWED_AT = CURRENT_TIMESTAMP()
      WHERE AGENT_ID = :AGENT_ID AND STATUS IN ('proposed', 'draft_failed') AND ARRAY_CONTAINS(ESCALATION_ID::VARIANT, :ESCALATION_IDS);
     n := SQLROWCOUNT;

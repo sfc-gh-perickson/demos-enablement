@@ -67,7 +67,7 @@ DECLARE
     lid STRING DEFAULT 'HUMAN:' || :METRIC || ':' || :REQUEST_ID;
     holdout FLOAT;
 BEGIN
-    USE DATABASE {{db}};
+    USE SCHEMA {{db}}.{{fw}};
     SELECT VALUE::FLOAT INTO :holdout FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = :AGENT_ID AND KEY = 'cal_holdout_share';
     MERGE INTO {{fw}}.CAL_LABELS t USING (SELECT 1) s ON t.AGENT_ID = :AGENT_ID AND t.LABEL_ID = :lid
     WHEN MATCHED THEN UPDATE SET LABEL_SCORE = LEAST(1, GREATEST(0, ROUND(ROUND(:SCORE * 3) / 3, 2))), NOTE = :NOTE,
@@ -106,7 +106,7 @@ DECLARE
     holdout FLOAT;
     n NUMBER;
 BEGIN
-    USE DATABASE {{db}};
+    USE SCHEMA {{db}}.{{fw}};
     SELECT VALUE::FLOAT INTO :holdout FROM {{fw}}.V_SETTINGS WHERE AGENT_ID = :AGENT_ID AND KEY = 'cal_holdout_share';
     MERGE INTO {{fw}}.CAL_LABELS t USING (
         SELECT 'TIER_A:' || m.METRIC || ':' || e.REQUEST_ID AS LABEL_ID, e.REQUEST_ID, m.METRIC,
@@ -196,7 +196,7 @@ def setting(session, agent_id, key, default):
     return json.loads(r[0][0]) if r and r[0][0] is not None else default
 
 def run(session, agent_id, metric, score_missing):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     kmin = float(setting(session, agent_id, "freeze_kappa", 0.6))
     amin = float(setting(session, agent_id, "freeze_band_agreement", 0.6))
     nmin = int(setting(session, agent_id, "min_cal_labels", 10))

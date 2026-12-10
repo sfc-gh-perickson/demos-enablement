@@ -10,6 +10,7 @@
     python3 scripts/deploy.py --check                           # render every template, check the agent is reachable; no changes
     python3 scripts/deploy.py --resume                          # skip templates whose rendered text already deployed
     python3 scripts/deploy.py --emit install.sql                # render everything into one script; no connection
+    python3 scripts/deploy.py --emit-setup setup.sql            # setup_account.sql filled in for this install, for ACCOUNTADMIN
     python3 scripts/deploy.py --emit-app-yml                    # write app.yml database/schema/warehouse from env.yaml
 
 An install is ONE schema (--schema / flywheel_schema, default FLYWHEEL) inside the database where the agents live
@@ -88,6 +89,11 @@ def app_name(sf):
     return re.sub(r"[^A-Z0-9_]", "_", n.upper())[:255]
 
 
+def app_label(sf):
+    """Display label per install: '<DB> Flywheel', plus the schema when it is not the default."""
+    return f"{sf.db} Flywheel" + ("" if sf.fw == "FLYWHEEL" else f" ({sf.fw})")
+
+
 def scope_label(scope):
     return ".".join(p for p in ((scope or {}).get("db"), (scope or {}).get("schema")) if p) or "?"
 
@@ -121,11 +127,137 @@ def warn_legacy(sf):
               "FACTS, APPS), or run the previous release's scripts/teardown.py.")
 
 
+def app_role_check(sf):
+    """The app runs as the role that deploys it, alone (owner's rights, no secondary roles). Check, as that role alone,
+    that it can read the registered agents' production question text: without READ UNREDACTED the events come back
+    redacted and Production / Ontology stay empty while everything looks fine locally through secondary roles."""
+    sf.q("USE SECONDARY ROLES NONE", check=False)
+    try:
+        role = sf.scalar("SELECT CURRENT_ROLE()")
+        agents = sf.q(f"SELECT AGENT_DB, AGENT_SCHEMA, AGENT_NAME FROM {sf.db}.{sf.fw}.AGENTS", check=False)
+        bad = []
+        for r in agents if isinstance(agents, list) else []:
+            n = sf.q(f"""SELECT COUNT(*) N, COUNT_IF(RECORD_ATTRIBUTES:"ai.observability.record_root.input" IS NOT NULL) T
+                         FROM TABLE(SNOWFLAKE.LOCAL.GET_AI_OBSERVABILITY_EVENTS('{r['AGENT_DB']}', '{r['AGENT_SCHEMA']}',
+                              '{r['AGENT_NAME']}', 'CORTEX AGENT'))
+                         WHERE RECORD:name::STRING = 'AgentV2RequestResponseInfo'
+                           AND RECORD_ATTRIBUTES:"snow.ai.observability.run.name" IS NULL""", check=False)
+            if isinstance(n, dict):
+                bad.append(f"{r['AGENT_NAME']}: {n['error'][:120]}")
+            elif n[0]["N"] and n[0]["T"] < n[0]["N"]:
+                bad.append(f"{r['AGENT_NAME']}: {n[0]['T']} of {n[0]['N']} production requests readable")
+    finally:
+        sf.q("USE SECONDARY ROLES ALL", check=False)
+    if bad:
+        sys.exit(f"role {role} (alone, as the app will run) cannot read production traces:\n  " + "\n  ".join(bad)
+                 + f"\nRun scripts/setup_account.sql for this install (it grants READ UNREDACTED AI OBSERVABILITY EVENTS TABLE"
+                   f" and MONITOR to {sf.db}_FLYWHEEL_ADMIN) and deploy as that role.")
+    return role
+
+
+def install_agents(sf):
+    """Agents the install covers: in the scope schema, else the whole install database (read-only SHOW AGENTS)."""
+    where = f"SCHEMA {sf.db}.{sf.scope_schema}" if sf.scope_schema else f"DATABASE {sf.db}"
+    rows = sf.q(f"SHOW AGENTS IN {where}")
+    return [f'{r["database_name"]}.{r["schema_name"]}.{r["name"]}'.upper() for r in rows]
+
+
+def agent_resources(sf, fqn):
+    """(semantic view schemas, warehouses) the agent's tools use: its current spec, plus every version the flywheel
+    already introspected (versions can use other warehouses than the default)."""
+    specs = []
+    d = sf.q(f"DESCRIBE AGENT {fqn}")
+    if d and d[0].get("agent_spec"):
+        specs.append(d[0]["agent_spec"])
+    v = sf.q(f"SELECT SPEC::STRING AS S FROM {sf.db}.{sf.fw}.AGENT_VERSIONS WHERE AGENT_ID = '{fqn}'", check=False)
+    specs += [r["S"] for r in v] if isinstance(v, list) else []
+    svs, whs = set(), set()
+    for s in specs:
+        try:
+            res = (json.loads(s) if isinstance(s, str) else s or {}).get("tool_resources") or {}
+        except ValueError:
+            continue
+        for r in res.values():
+            if r.get("semantic_view"):
+                svs.add(".".join(r["semantic_view"].upper().split(".")[:2]))
+            wh = (r.get("execution_environment") or {}).get("warehouse") or r.get("warehouse")
+            if wh:
+                whs.add(wh.upper())
+    return svs, whs
+
+
+def emit_setup(sf, path, experiments=False, move_from_role=None):
+    """scripts/setup_account.sql with every placeholder filled from env.yaml and the agents themselves, for ACCOUNTADMIN
+    to run. The template stays the one place the grants are written; this only fills it in and repeats the per-schema
+    and per-warehouse grants when the agents use more than one."""
+    agents = install_agents(sf)
+    if not agents:
+        sys.exit(f"no Cortex Agents visible in {sf.db}{'.' + sf.scope_schema if sf.scope_schema else ''} for role "
+                 f"{sf.scalar('SELECT CURRENT_ROLE()')}: run --emit-setup as a role that can see them")
+    svs, whs, agent_schemas = set(), set(), sorted({a.split(".")[1] for a in agents})
+    for a in agents:
+        s, w = agent_resources(sf, a)
+        svs |= s
+        whs |= w
+    # the agents' current tool warehouses first (agent_wh), then the ones only older versions use
+    current = set()
+    for a in agents:
+        d = sf.q(f"DESCRIBE AGENT {a}")
+        spec = json.loads(d[0]["agent_spec"]) if d and d[0].get("agent_spec") else {}
+        current |= {((r.get("execution_environment") or {}).get("warehouse") or "").upper()
+                    for r in (spec.get("tool_resources") or {}).values()}
+    svs, whs = sorted(svs) or [f"{sf.db}.{agent_schemas[0]}"], sorted(whs, key=lambda w: (w not in current, w))
+    user = sf.scalar("SELECT CURRENT_USER()")
+    with open(os.path.join(ROOT, "scripts", "setup_account.sql")) as f:
+        t = f.read()
+    vals = {"install_db": sf.db, "flywheel_schema": sf.fw, "agent_schema": agent_schemas[0], "sv_schema": svs[0],
+            "sv_db": svs[0].split(".")[0], "wh": sf.wh, "agent_wh": whs[0] if whs else sf.wh, "app_user": user}
+    for k, v in vals.items():
+        t = re.sub(rf"(?m)^(SET {k}\s*=\s*)'[^']*'", lambda m: m.group(1) + f"'{v}'", t)
+    # more than one agent schema / semantic-view schema / tool warehouse: repeat those grants for the others
+    extra = [f"GRANT USAGE ON WAREHOUSE {w} TO ROLE IDENTIFIER($admin_role);" for w in whs[1:]]
+    for s in agent_schemas[1:]:
+        extra += [f"GRANT USAGE ON SCHEMA {sf.db}.{s} TO ROLE IDENTIFIER($admin_role);",
+                  f"GRANT USAGE, MONITOR ON ALL AGENTS IN SCHEMA {sf.db}.{s} TO ROLE IDENTIFIER($admin_role);",
+                  f"GRANT USAGE, MONITOR ON FUTURE AGENTS IN SCHEMA {sf.db}.{s} TO ROLE IDENTIFIER($admin_role);"]
+        if experiments:
+            extra.append(f"GRANT MODIFY ON ALL AGENTS IN SCHEMA {sf.db}.{s} TO ROLE IDENTIFIER($admin_role);")
+    for s in svs[1:]:
+        extra += [f"GRANT USAGE ON DATABASE {s.split('.')[0]} TO ROLE IDENTIFIER($reader_role);",
+                  f"GRANT USAGE ON SCHEMA {s} TO ROLE IDENTIFIER($reader_role);",
+                  f"GRANT SELECT ON ALL SEMANTIC VIEWS IN SCHEMA {s} TO ROLE IDENTIFIER($reader_role);",
+                  f"GRANT SELECT ON ALL TABLES IN SCHEMA {s} TO ROLE IDENTIFIER($reader_role);",
+                  f"GRANT SELECT ON ALL VIEWS IN SCHEMA {s} TO ROLE IDENTIFIER($reader_role);"]
+        if experiments:
+            extra.append(f"GRANT CREATE SEMANTIC VIEW ON SCHEMA {s} TO ROLE IDENTIFIER($admin_role);")
+    if extra:
+        marker = "-- the reader role sees the flywheel's own tables"
+        t = t.replace(marker, "-- generated: the agents use more than one schema / warehouse\n" + "\n".join(extra) + "\n\n" + marker)
+    if experiments:
+        t = re.sub(r"(?m)^-- (GRANT MODIFY ON (?:ALL|FUTURE) AGENTS IN SCHEMA)", r"\1", t)
+    if move_from_role:
+        head, sep, tail = t.partition("-- existing install")
+        tail = re.sub(r"(?m)^-- ((?:SET old_|DROP |GRANT OWNERSHIP ON ALL ).*)$", r"\1", tail)
+        t = head + sep + tail
+    t = re.sub(r"(?m)^-- (SET app_fqn|GRANT USAGE ON APPLICATION SERVICE)", r"-- after the app deploy: \1", t)
+    header = (f"-- Generated by scripts/deploy.py --emit-setup for {sf.db}.{sf.fw} (scope {sf.db}"
+              f"{'.' + sf.scope_schema if sf.scope_schema else ''}); run as ACCOUNTADMIN.\n"
+              f"-- agents: {', '.join(agents)}\n-- semantic view schemas: {', '.join(svs)}\n"
+              f"-- tool warehouses: {', '.join(whs) or '(none found)'}\n"
+              f"-- experiments (MODIFY on the agents): {'yes' if experiments else 'no'}; "
+              f"move an existing install from role: {move_from_role or 'no'}\n\n")
+    with open(path, "w") as f:
+        f.write(header + t)
+    print(f"wrote {path}: {len(agents)} agent(s), {len(svs)} semantic view schema(s), {len(whs)} tool warehouse(s); "
+          f"admin role {sf.db}_FLYWHEEL_ADMIN. Review it, run it as ACCOUNTADMIN, then deploy as that role.")
+
+
 def emit_app_yml(sf, path):
-    """Rewrites only the name / database / schema / warehouse values in app.yml; everything else is kept byte for byte."""
+    """Rewrites only the name / label / database / schema / warehouse values in app.yml; everything else is kept byte for byte."""
     with open(os.path.join(ROOT, "app.yml")) as f:
         text = f.read()
     text = re.sub(r"(?m)^(name:\s*)\S+", lambda m: m.group(1) + app_name(sf), text)
+    text = re.sub(r"(?m)^(label:\s*).*$", lambda m: m.group(1) + app_label(sf), text)
     text = re.sub(r"(?m)^(database:\s*)\S+", lambda m: m.group(1) + sf.db, text)
     text = re.sub(r"(?m)^(schema:\s*)\S+", lambda m: m.group(1) + sf.fw, text)
     text = re.sub(r"(?m)^(query_warehouse:\s*)\S+", lambda m: m.group(1) + sf.wh, text)
@@ -154,6 +286,14 @@ def main():
     p.add_argument("--emit", metavar="PATH", help="Render the selected templates into one SQL script; no connection")
     p.add_argument("--emit-app-yml", metavar="PATH", nargs="?", const=os.path.join(ROOT, "app.yml"),
                    help="Write app.yml (default: in place) with name/database/schema/warehouse; no connection")
+    p.add_argument("--emit-setup", metavar="PATH",
+                   help="Write scripts/setup_account.sql filled in for this install (roles, grants, the agents' semantic "
+                        "view schemas and tool warehouses, found read-only) for ACCOUNTADMIN to run")
+    p.add_argument("--experiments", action="store_true",
+                   help="With --emit-setup: also grant MODIFY on the agents (Experiments create versions, promote, roll back)")
+    p.add_argument("--move-from-role", metavar="ROLE",
+                   help="With --emit-setup: the install was first deployed as ROLE; drop its app and move every object "
+                        "in the schema to the admin role (the app gets a new URL)")
     a = p.parse_args()
     if a.no_agent and a.agent:
         sys.exit("--agent and --no-agent are mutually exclusive")
@@ -177,8 +317,13 @@ def main():
         if missing:
             sys.exit(f"unknown steps: {sorted(missing)}; available: {[step_name(t) for t in templates()]}")
 
+    if a.emit_setup:
+        emit_setup(sf, a.emit_setup, a.experiments, a.move_from_role)
+        return
     if a.emit_app_yml:
+        role = app_role_check(sf)
         emit_app_yml(sf, a.emit_app_yml)
+        print(f"  the app will be owned by and run as {role}; deploy with:  snow app deploy -c {sf.connection} --role {role}")
     if a.emit:
         emit(sf, todo, a.emit)
     if a.emit or a.emit_app_yml:

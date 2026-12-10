@@ -60,7 +60,7 @@ def run(session, FQN, FORCE_DRAFT):
     agent_id = f"{adb}.{asch}.{aname}"
     qname = ".".join(ident(p) for p in parts)
     out = {"agent_id": agent_id}
-    q(session, "USE DATABASE {{db}}")
+    q(session, "USE SCHEMA {{db}}.{{fw}}")
     if not q(session, "SELECT {{fw}}.IN_SCOPE(?)", [agent_id])[0][0]:
         sc = json.loads(q(session, "SELECT {{fw}}.SCOPE()")[0][0] or "{}")
         raise ValueError(f"agent {agent_id} is outside this install (scope {'.'.join(p for p in (sc.get('db') or '{{db}}', sc.get('schema')) if p)})")

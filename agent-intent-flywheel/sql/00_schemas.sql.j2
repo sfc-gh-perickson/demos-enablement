@@ -80,10 +80,6 @@ CREATE OR REPLACE FUNCTION {{fw}}.SCOPE()
 RETURNS VARIANT
 COMMENT = 'Install scope {"db", "schema", "flywheel_schema"} from META'
 AS $$ SELECT ANY_VALUE(VALUE) FROM {{fw}}.META WHERE KEY = 'scope' $$;
--- Same value as a procedure, for clients that CALL it (functions and procedures are separate namespaces).
-CREATE OR REPLACE PROCEDURE {{fw}}.SCOPE()
-RETURNS VARIANT LANGUAGE SQL EXECUTE AS CALLER
-AS $$ BEGIN RETURN (SELECT {{fw}}.SCOPE()); END $$;
 
 -- TRUE iff FQN (DB.SCHEMA.NAME, quotes ignored, case-insensitive) is in the install's database and, when the scope
 -- names a schema, in that schema.

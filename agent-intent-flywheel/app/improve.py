@@ -646,9 +646,24 @@ def register(app, x):
                 if v["ALIAS"] and not v["EVAL_RUN"]:
                     job["log"].append(f"{v['NAME']}: starting eval run")
                     started.append(start_eval(a, v, rd["DATASET_VERSION"])["run_name"])
+            # variants are only comparable to production on the same eval-set version: run production on it too if it
+            # has no run there yet (the same rule as RUN_VARIANTS)
+            b = ensure_baseline(a, rd["DATASET_VERSION"])
+            if b:
+                job["log"].append(f"baseline: production on eval set v{rd['DATASET_VERSION']} ({b})")
+                started.append(b)
             set_round(a, rid, "running")
             return {"started": started}
         return x.background("lab_launch", work, round_id=rid, agent=a)
+
+    def ensure_baseline(a, dv):
+        """Start the production alias on eval-set version dv unless it already has a run there; returns the run name."""
+        _, _, pa = prod_version(a)
+        have = (q1(f"""SELECT COUNT(*) AS N FROM {FW}.RUNS WHERE AGENT_ID = %s AND ALIAS = %s AND DATASET_VERSION = %s
+                       AND STATUS <> 'FAILED'""", (a, pa.upper(), dv)) or {}).get("N", 0)
+        if have:
+            return None
+        return start_eval(a, {"ALIAS": pa, "NAME": "baseline", "VARIANT_ID": None}, dv)["run_name"]
 
     @app.post("/api/lab/{rid}/launch")
     def lab_launch(rid: str, agent: str = None):
@@ -698,7 +713,7 @@ def register(app, x):
                 for r in qs(f"SELECT AGENT_ID, ROUND_ID FROM {FW}.LAB_ROUNDS WHERE STATUS IN ('running', 'piloting')"):
                     compute_round(r["AGENT_ID"], r["ROUND_ID"])
             except Exception as e:  # keep polling; the next pass retries
-                print(f"lab poller: {e}", flush=True)
+                print(f"lab poller: {type(e).__name__}: {str(e)[:500]}", flush=True)
 
     threading.Thread(target=poller, daemon=True, name="lab-poller").start()
 

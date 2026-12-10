@@ -36,7 +36,7 @@ def setting(session, a, k, d=None):
     return d if v is None else v
 
 def run(session, agent_id, steps):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     plan = {
         "resolve":            ("{{fw}}.RESOLVE_INTENTS", lambda: [agent_id, int(setting(session, agent_id, "loop_resolve_max", 200)), False]),
         "assets":             ("{{fw}}.EXTRACT_ASSETS", lambda: [agent_id]),
@@ -88,7 +88,7 @@ $$
 import re
 
 def run(session, agent_id, warehouse):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     if not re.match(r"^[A-Z0-9_$]+\.[A-Z0-9_$]+\.[A-Z0-9_$]+$", agent_id or "") or not re.match(r"^[A-Z0-9_$]+$", (warehouse or "").upper()):
         return {"ok": False, "error": "agent must be DATABASE.SCHEMA.AGENT_NAME and warehouse a plain name"}
     name = agent_id.split(".")[-1]

@@ -24,9 +24,17 @@ def job(job_id: str):
 # ------------------------------------------------------------------ install
 @router.get("/api/install")
 def install():
-    """The flywheel schema this app serves and the agents it may cover (scope: a database, or one schema in it)."""
+    """The flywheel schema this app serves and the agents it may cover (scope: a database, or one schema in it).
+    `redacted`: production traces exist but none has question text, i.e. this role lacks READ UNREDACTED AI OBSERVABILITY
+    EVENTS TABLE (eval-run traces keep their text; the app runs as its owner role without secondary roles)."""
     sc = install_scope()
-    return {"db": DB, "schema": SCHEMA, "scope": sc, "label": scope_label(sc)}
+    try:
+        t = q1(f"""SELECT COUNT(*) AS N, COUNT(QUESTION) AS WITH_Q, CURRENT_ROLE() AS ROLE FROM {FW}.V_TRACES
+                   WHERE RUN_NAME IS NULL""") or {}
+        redacted = bool(t.get("N")) and not t.get("WITH_Q")
+    except Exception:  # noqa: BLE001  (not deployed yet / no agent)
+        t, redacted = {}, False
+    return {"db": DB, "schema": SCHEMA, "scope": sc, "label": scope_label(sc), "redacted": redacted, "role": t.get("ROLE")}
 
 
 @router.get("/api/install/agents")

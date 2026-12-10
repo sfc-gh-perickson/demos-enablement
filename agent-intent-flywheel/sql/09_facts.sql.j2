@@ -40,8 +40,9 @@ DECLARE
     since TIMESTAMP_LTZ;
     merged NUMBER;
     billed NUMBER;
+    billing_note STRING DEFAULT NULL;
 BEGIN
-    USE DATABASE {{db}};
+    USE SCHEMA {{db}}.{{fw}};
     SELECT IFF(:FULL_REBUILD, '1970-01-01'::TIMESTAMP_LTZ,
                COALESCE(DATEADD(day, -2, MAX(LAST_TS)), '1970-01-01'::TIMESTAMP_LTZ)) INTO :since
       FROM {{fw}}.WATERMARKS WHERE AGENT_ID = :AGENT_ID AND STEP = 'facts_base';
@@ -90,23 +91,31 @@ BEGIN
     END IF;
 
     -- Credits: token credits + attributed SQL credits from CORTEX_AGENT_USAGE_HISTORY (lags; retried while NULL).
-    UPDATE {{fw}}.TRACE_BASE t SET CREDITS = u.CREDITS
-    FROM (SELECT REQUEST_ID, SUM(COALESCE(TOKEN_CREDITS, 0) + COALESCE(METADATA:sql_query_credits::FLOAT, 0)
-                                 + COALESCE(METADATA:ai_functions_credits::FLOAT, 0)) AS CREDITS
-          FROM SNOWFLAKE.ACCOUNT_USAGE.CORTEX_AGENT_USAGE_HISTORY
-          WHERE AGENT_DATABASE_NAME || '.' || AGENT_SCHEMA_NAME || '.' || AGENT_NAME = :AGENT_ID
-            AND START_TIME >= DATEADD(day, -15, CURRENT_TIMESTAMP())
-          GROUP BY 1) u
-    WHERE t.AGENT_ID = :AGENT_ID AND t.CREDITS IS NULL AND t.BILLING_REQUEST_ID = u.REQUEST_ID
-      AND t.START_TS >= DATEADD(day, -14, CURRENT_TIMESTAMP());
-    billed := SQLROWCOUNT;
+    -- Needs the SNOWFLAKE.USAGE_VIEWER database role; without it credits stay NULL and everything else still runs
+    -- (the frontier then compares correct rate only).
+    BEGIN
+        UPDATE {{fw}}.TRACE_BASE t SET CREDITS = u.CREDITS
+        FROM (SELECT REQUEST_ID, SUM(COALESCE(TOKEN_CREDITS, 0) + COALESCE(METADATA:sql_query_credits::FLOAT, 0)
+                                     + COALESCE(METADATA:ai_functions_credits::FLOAT, 0)) AS CREDITS
+              FROM SNOWFLAKE.ACCOUNT_USAGE.CORTEX_AGENT_USAGE_HISTORY
+              WHERE AGENT_DATABASE_NAME || '.' || AGENT_SCHEMA_NAME || '.' || AGENT_NAME = :AGENT_ID
+                AND START_TIME >= DATEADD(day, -15, CURRENT_TIMESTAMP())
+              GROUP BY 1) u
+        WHERE t.AGENT_ID = :AGENT_ID AND t.CREDITS IS NULL AND t.BILLING_REQUEST_ID = u.REQUEST_ID
+          AND t.START_TS >= DATEADD(day, -14, CURRENT_TIMESTAMP());
+        billed := SQLROWCOUNT;
+    EXCEPTION
+        WHEN OTHER THEN
+            billed := NULL;
+            billing_note := 'credits unavailable: grant DATABASE ROLE SNOWFLAKE.USAGE_VIEWER to this role (' || SQLERRM || ')';
+    END;
 
     MERGE INTO {{fw}}.WATERMARKS w USING (SELECT :AGENT_ID AS A) s ON w.AGENT_ID = s.A AND w.STEP = 'facts_base'
     WHEN MATCHED THEN UPDATE SET LAST_TS = (SELECT MAX(START_TS) FROM {{fw}}.TRACE_BASE WHERE AGENT_ID = :AGENT_ID),
                                  LAST_RUN = CURRENT_TIMESTAMP(), ROWS_DONE = :merged
     WHEN NOT MATCHED THEN INSERT (AGENT_ID, STEP, LAST_TS, ROWS_DONE)
         VALUES (s.A, 'facts_base', (SELECT MAX(START_TS) FROM {{fw}}.TRACE_BASE WHERE AGENT_ID = :AGENT_ID), :merged);
-    RETURN OBJECT_CONSTRUCT('merged', :merged, 'newly_billed', :billed);
+    RETURN OBJECT_CONSTRUCT('merged', :merged, 'newly_billed', :billed, 'billing', :billing_note);
 END;
 $$;
 
@@ -302,7 +311,7 @@ $$
 DECLARE
     base VARIANT;
 BEGIN
-    USE DATABASE {{db}};
+    USE SCHEMA {{db}}.{{fw}};
     CALL {{fw}}.REFRESH_BASE(:AGENT_ID) INTO :base;
     ALTER DYNAMIC TABLE {{fw}}.TRACE_JUDGE REFRESH;
     ALTER DYNAMIC TABLE {{fw}}.TRACE_CONCEPT REFRESH;

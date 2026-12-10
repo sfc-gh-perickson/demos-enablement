@@ -16,7 +16,7 @@ DECLARE
     n_inferred NUMBER;
     cats ARRAY;
 BEGIN
-    USE DATABASE {{db}};
+    USE SCHEMA {{db}}.{{fw}};
     MERGE INTO {{fw}}.TRACE_PERSONA t USING (
         SELECT REQUEST_ID, PERSONA_ID, METHOD FROM (
             SELECT s.REQUEST_ID, s.PERSONA_ID, 'SIM' AS METHOD, 0 AS PRI FROM {{fw}}.V_SIM_TRUTH s WHERE s.AGENT_ID = :AGENT_ID
@@ -78,7 +78,7 @@ DECLARE
     oc ARRAY;
     n NUMBER;
 BEGIN
-    USE DATABASE {{db}};
+    USE SCHEMA {{db}}.{{fw}};
     IF (:REFRESH) THEN
         DELETE FROM {{fw}}.QUESTION_TAGS WHERE AGENT_ID = :AGENT_ID;
     END IF;

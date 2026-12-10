@@ -224,7 +224,7 @@ def scope_label(scope):
 def install_scope():
     """{db, schema} the install covers, from {FW}.SCOPE(); {db, schema: None} when it cannot be read."""
     try:
-        r = q(f"CALL {FW}.SCOPE()")
+        r = q(f"SELECT {FW}.SCOPE() AS SCOPE")
         v = next(iter(r[0].values())) if r else None
         v = json.loads(v) if isinstance(v, str) else (v or {})
         return {"db": (v.get("db") or DB).upper(), "schema": (v.get("schema") or None) and v["schema"].upper()}

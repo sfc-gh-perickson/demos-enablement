@@ -50,10 +50,10 @@ def eval_rows_sql(session):
     if not (idc and qc and "AGENT_ID" in cols):
         return None
     return (f"SELECT AGENT_ID, 'EVAL_ROW' AS SOURCE, {idc}::STRING AS SOURCE_ID, 1 AS TURN_NO, {qc} AS QUESTION, "
-            f"NULL::STRING AS ANSWER, NULL::TIMESTAMP_LTZ AS TS FROM {{fw}}.DATASET_ROWS")
+            f"NULL::STRING AS ANSWER, NULL::TIMESTAMP_LTZ AS TS, 0 AS PRIORITY FROM {{fw}}.DATASET_ROWS")
 
 def run(session, AGENT_ID, MAX_SOURCES, REPROCESS):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     model = setting(session, AGENT_ID, "extract_model", "claude-sonnet-4-6")
     emb_model = setting(session, AGENT_ID, "embed_model", "snowflake-arctic-embed-l-v2.0")
     k = int(setting(session, AGENT_ID, "resolve_top_k", 5))
@@ -64,7 +64,8 @@ def run(session, AGENT_ID, MAX_SOURCES, REPROCESS):
 
     srcs = ["""SELECT AGENT_ID, 'TRACE' AS SOURCE, REQUEST_ID AS SOURCE_ID,
                       ROW_NUMBER() OVER (PARTITION BY AGENT_ID, COALESCE(NULLIF(THREAD_ID,'0'), REQUEST_ID) ORDER BY START_TS) AS TURN_NO,
-                      QUESTION, ANSWER, TS FROM {{fw}}.V_TRACES WHERE QUESTION IS NOT NULL"""]
+                      QUESTION, ANSWER, TS, IFF(SOURCE = 'PROD', 1, 2) AS PRIORITY
+                      FROM {{fw}}.V_TRACES WHERE QUESTION IS NOT NULL"""]
     e = eval_rows_sql(session)
     if e:
         srcs.append(e)
@@ -81,7 +82,8 @@ def run(session, AGENT_ID, MAX_SOURCES, REPROCESS):
           -- eval-run traces inherit their eval-set row's concepts ({{fw}}.LINK_RUNS); no need to resolve them again
           AND NOT EXISTS (SELECT 1 FROM {{fw}}.CONCEPT_MAP i WHERE i.AGENT_ID = s.AGENT_ID AND s.SOURCE = 'TRACE'
               AND i.SOURCE = 'TRACE' AND i.SOURCE_ID = s.SOURCE_ID AND i.METHOD = 'EVAL_ROW')
-        ORDER BY IFF(s.SOURCE = 'EVAL_ROW', 0, 1), s.TS DESC NULLS LAST   -- eval-set questions first, then newest traces
+        -- eval-set questions first, then production traces (newest first), then eval-run traces
+        ORDER BY s.PRIORITY, s.TS DESC NULLS LAST
         LIMIT {int(MAX_SOURCES)}""", params=[AGENT_ID]).collect()
     n_src = session.sql("SELECT COUNT(*) N FROM {{fw}}._WORK").collect()[0]["N"]
     if n_src == 0:

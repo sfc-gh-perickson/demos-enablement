@@ -152,7 +152,7 @@ def complete(session, model, prompt, schema):
     return json.loads(r[0][0])
 
 def run(session, agent_id, question, trace_context):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     model = setting(session, agent_id, "draft_model", "claude-sonnet-4-6")
     prod_alias = setting(session, agent_id, "prod_alias")
     asof = setting(session, agent_id, "eval_asof_date") or datetime.date.today().isoformat()
@@ -259,7 +259,7 @@ def as_obj(v):
     return json.loads(v) if isinstance(v, str) else v
 
 def run(session, agent_id, question_ids, note, register):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     slug = re.sub(r"[^A-Z0-9]+", "_", agent_id.upper()).strip("_")
     prev = session.sql("SELECT MAX(DATASET_VERSION) FROM {{fw}}.DATASET_VERSIONS WHERE AGENT_ID = ?", params=[agent_id]).collect()[0][0]
     n = int(prev or 0) + 1
@@ -317,7 +317,7 @@ $$
 import re
 
 def run(session, agent_id, version):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     v = session.sql("SELECT VIEW_NAME FROM {{fw}}.DATASET_VERSIONS WHERE AGENT_ID = ? AND DATASET_VERSION = ?",
                     params=[agent_id, int(version)]).collect()
     if not v:
@@ -367,7 +367,7 @@ def qid(prefix, text):
     return prefix + "_" + hashlib.md5(text.strip().lower().encode()).hexdigest()[:10]
 
 def run(session, agent_id, n_generated):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     if session.sql("SELECT COUNT(*) FROM {{fw}}.DATASET_VERSIONS WHERE AGENT_ID = ?", params=[agent_id]).collect()[0][0]:
         return {"skipped": "dataset v1 already exists"}
     out = {"seed": 0, "generated": 0, "generation_failures": []}
@@ -451,7 +451,7 @@ EXECUTE AS CALLER
 AS
 $$
 BEGIN
-    USE DATABASE {{db}};
+    USE SCHEMA {{db}}.{{fw}};
     DELETE FROM {{fw}}.CONCEPT_MAP WHERE AGENT_ID = :AGENT_ID AND SOURCE = 'EVAL_ROW';
     DELETE FROM {{fw}}.CANDIDATE_RETRIEVAL WHERE AGENT_ID = :AGENT_ID AND SOURCE = 'EVAL_ROW';
     DELETE FROM {{fw}}.INTENT_CANDIDATES WHERE AGENT_ID = :AGENT_ID AND SOURCE = 'EVAL_ROW';
@@ -480,7 +480,7 @@ DECLARE
     scores NUMBER;
     inherited NUMBER;
 BEGIN
-    USE DATABASE {{db}};
+    USE SCHEMA {{db}}.{{fw}};
     MERGE INTO {{fw}}.RUNS t USING (
         SELECT RUN_NAME, MAX(VERSION_NAME) AS VERSION_NAME, MAX(ALIAS) AS ALIAS, MIN(START_TS) AS STARTED_AT
         FROM {{fw}}.V_TRACES WHERE AGENT_ID = :AGENT_ID AND RUN_NAME IS NOT NULL GROUP BY 1
@@ -572,8 +572,12 @@ BEGIN
     FROM {{fw}}.RUN_RESULTS rr JOIN q ON q.QUESTION_ID = rr.QUESTION_ID
     WHERE rr.AGENT_ID = :AGENT_ID
       AND NOT EXISTS (SELECT 1 FROM {{fw}}.TRACE_PERSONA x WHERE x.AGENT_ID = rr.AGENT_ID AND x.REQUEST_ID = rr.REQUEST_ID);
+    LET personas := SQLROWCOUNT;
+    -- built-in eval scores become ground-truth labels for the judges that have a built-in counterpart, so the Judges
+    -- page can calibrate and optimize them without hand labels
+    CALL {{fw}}.SEED_CAL_LABELS(:AGENT_ID);
     RETURN OBJECT_CONSTRUCT('runs_merged', :new_runs, 'results_merged', :linked, 'scores_merged', :scores,
-                            'concepts_inherited', :inherited, 'personas_inherited', SQLROWCOUNT);
+                            'concepts_inherited', :inherited, 'personas_inherited', :personas);
 END;
 $$;
 

@@ -110,7 +110,7 @@ def member_roles(sql, kind, names):
     return sorted(roles)
 
 def run(session, agent_id):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     # semantic-view members: {sv: {"TABLE.MEMBER": {kind, expr, table}}}
     members = {}
     for r in session.sql("""SELECT SV_FQN, OBJECT_KIND, TABLE_NAME, MEMBER_NAME,

@@ -21,7 +21,7 @@ $$
 import json, re
 
 def run(session, fqn):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     checks = []
 
     def check(key, label, fn, fix):
@@ -95,6 +95,19 @@ def run(session, fqn):
             checks.append({"key": "traces", "label": "Traces for this agent", "ok": True, "detail": f"{n[0]} observability events",
                            "fix": None if n[0] else "No traces yet: that is fine. Simulate sends questions to the agent; their traces appear "
                                                     "1-2 minutes later. If they never do, agent observability is not being recorded."})
+            # Without READ UNREDACTED, production requests come back with the question and answer text removed (eval-run
+            # requests keep theirs), so Production and Ontology stay empty. The app runs as its owner role without
+            # secondary roles, so a check that passes through a secondary role can still fail in the app; the app warns too.
+            if n[0]:
+                txt = one(f"""SELECT COUNT(*), COUNT_IF(RECORD_ATTRIBUTES:"ai.observability.record_root.input" IS NOT NULL) FROM {ev_src}
+                              WHERE RECORD:name::STRING = 'AgentV2RequestResponseInfo'
+                                AND RECORD_ATTRIBUTES:"snow.ai.observability.run.name" IS NULL""")
+                ok = not (txt and txt[0]) or txt[1] == txt[0]
+                checks.append({"key": "content", "label": "Production question and answer text readable",
+                               "ok": ok, "detail": f"{txt[1]} of {txt[0]} production requests with text" if txt and txt[0] else "no production requests yet",
+                               "fix": None if ok else
+                                      f"Production traces are redacted for role {one('SELECT CURRENT_ROLE()')[0]}: as ACCOUNTADMIN run GRANT "
+                                      "READ UNREDACTED AI OBSERVABILITY EVENTS TABLE ON ACCOUNT TO ROLE <the app's owner role>."})
             ev = one(f"""SELECT COUNT(DISTINCT RECORD_ATTRIBUTES:"snow.ai.observability.run.name"::STRING) FROM {ev_src}
                          WHERE RECORD_ATTRIBUTES:"snow.ai.observability.run.name" IS NOT NULL""")
             checks.append({"key": "evals", "label": "Existing Cortex evaluation runs", "ok": True,
@@ -124,7 +137,7 @@ def call(session, sql, params=None):
     return as_obj(r[0][0]) if r else None
 
 def run(session, fqn, options, step):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     a = (fqn or "").strip().upper()
     if not re.match(r"^[A-Z0-9_$]+\.[A-Z0-9_$]+\.[A-Z0-9_$]+$", a):
         return {"ok": False, "error": "agent must be DATABASE.SCHEMA.AGENT_NAME"}

@@ -27,13 +27,22 @@ What a fresh install gives you:
 
 ## 2. Account setup (once, by ACCOUNTADMIN)
 
-Fill in the `SET` placeholders at the top of `scripts/setup_account.sql` (`install_db`, `flywheel_schema`,
-`agent_schema`, `sv_schema`, `sv_db`, `wh`, `app_user`) and run it in Snowsight or any SQL client. It creates
-`<YOUR_DB>_FLYWHEEL_ADMIN` (runs the app, deploy and loop) and `<YOUR_DB>_FLYWHEEL_READER` (SELECT only, used for
-model-written SQL), creates the flywheel schema `<YOUR_DB>.FLYWHEEL`, and grants: `USAGE, CREATE SCHEMA` on
-`<YOUR_DB>`, a warehouse, `EXECUTE TASK`, `SNOWFLAKE.CORTEX_USER`, AI observability read (unredacted),
-`USAGE`/`MONITOR` on all and future agents in the agent schema, and `SELECT` on the semantic views and tables.
-`MODIFY` on the agents is commented out; uncomment it only if you will run Experiments.
+Generate the setup script for your install from `config/env.yaml` (step 3: `connection`, `flywheel_db`, optional
+`scope_schema`, `warehouse`) and the agents themselves, then run it in Snowsight or any SQL client as ACCOUNTADMIN:
+
+```bash
+# any role that can see the agents (the admin role doesn't exist yet); --experiments adds MODIFY on the agents
+FLYWHEEL_ROLE=SYSADMIN python3 scripts/deploy.py --emit-setup setup.sql [--experiments]
+```
+
+It fills in `scripts/setup_account.sql` (the one place the grants are written): the agents in scope, every semantic
+view schema their tools use and every warehouse any of their versions runs on, found read-only. It creates
+`<YOUR_DB>_FLYWHEEL_ADMIN` (owns and runs the app, deploy and loop), `<YOUR_DB>_FLYWHEEL_READER` (SELECT only, used for
+model-written SQL) and `<YOUR_DB>_FLYWHEEL_USER` (opens the app), creates the flywheel schema `<YOUR_DB>.FLYWHEEL`,
+and grants: `USAGE, CREATE SCHEMA` on `<YOUR_DB>`, the warehouses, `EXECUTE TASK`, `SNOWFLAKE.CORTEX_USER`, AI
+observability read (unredacted), `USAGE`/`MONITOR` on all and future agents in the agent schema, and `SELECT` on the
+semantic views and tables. `MODIFY` on the agents is added only with `--experiments`. An install first deployed as
+another role: add `--move-from-role <ROLE>` (drops the app, moves every object in the schema to the admin role).
 
 Optional: cost columns (credits per request) read `SNOWFLAKE.ACCOUNT_USAGE.CORTEX_AGENT_USAGE_HISTORY`, which needs
 `GRANT IMPORTED PRIVILEGES ON DATABASE SNOWFLAKE TO ROLE <YOUR_DB>_FLYWHEEL_ADMIN`. The script doesn't grant it.
@@ -129,7 +138,8 @@ Write your install into `app.yml` (app name `<YOUR_DB>_FLYWHEEL`, database, sche
 ```bash
 python3 scripts/deploy.py --emit-app-yml
 snow app validate
-snow app deploy                                # builds the UI and the API in Snowflake, prints the app URL
+snow app deploy -c <connection> --role <YOUR_DB>_FLYWHEEL_ADMIN   # builds the UI and the API, prints the app URL
+# the app runs as this role alone (no secondary roles) and its owner can't change later: deploy as the admin role
 ```
 
 The app runs as its own service identity (owner's rights) using its session token: grant the deploying role's
@@ -188,6 +198,7 @@ your agent's existing versions or its default version.
 |---|---|---|
 | Role `<YOUR_DB>_FLYWHEEL_ADMIN` | runs the app, the deploy and the loop | owns the flywheel schema |
 | Role `<YOUR_DB>_FLYWHEEL_READER` | SELECT only, granted to the admin role | the role model-written SQL (Cortex Code drafting) runs as, so it cannot change anything |
+| Role `<YOUR_DB>_FLYWHEEL_USER` | `USAGE` on the application service | opens the app; it sees what the admin role sees, including unredacted production questions |
 | Grants to the admin role | `USAGE, OPERATE` on the warehouse; `USAGE, CREATE SCHEMA` on `<YOUR_DB>`; `EXECUTE TASK` and `READ UNREDACTED AI OBSERVABILITY EVENTS TABLE` (account level); `SNOWFLAKE.CORTEX_USER`; `SNOWFLAKE.AI_OBSERVABILITY_READER`; `USAGE, MONITOR` on all and future agents in the agent schema (`MODIFY` optional); `CREATE SEMANTIC VIEW` on the semantic views' schema | read each agent's traces and run evaluations; `MODIFY` and `CREATE SEMANTIC VIEW` are used only by experiments |
 | Grants to the reader role | `USAGE` on the warehouse; `SNOWFLAKE.CORTEX_USER`; `SELECT` on the agent's semantic views and their tables, and on the flywheel schema | read-only drafting of expected answers |
 

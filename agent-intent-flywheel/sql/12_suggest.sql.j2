@@ -60,7 +60,7 @@ def as_obj(v):
     return json.loads(v) if isinstance(v, str) else v
 
 def run(session, agent_id, max_concepts, concept_id, persona_id=None, draft_answers=True):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     model = setting(session, agent_id, "draft_model", "claude-sonnet-4-6")
     n = int(max_concepts or setting(session, agent_id, "suggest_max_concepts", 3))
     k = int(setting(session, agent_id, "suggest_traces_per_concept", 3))
@@ -172,7 +172,7 @@ def as_obj(v):
     return json.loads(v) if isinstance(v, str) else v
 
 def run(session, agent_id, suggestion_ids, note):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     rows = session.sql("""SELECT SUGGESTION_ID, CONCEPT_ID, SOURCE_REQUESTS, DRAFT FROM {{fw}}.SUGGESTED_QUESTIONS
                           WHERE AGENT_ID = ? AND STATUS IN ('suggested', 'approved')
                             AND SUGGESTION_ID IN (SELECT VALUE::STRING FROM TABLE(FLATTEN(PARSE_JSON(?))))""",

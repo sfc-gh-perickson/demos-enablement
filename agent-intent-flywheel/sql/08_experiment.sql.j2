@@ -157,7 +157,7 @@ def setting(session, a, k, d=None):
     return d if v is None else v
 
 def run(session, agent_id, max_concepts):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     n = int(max_concepts or setting(session, agent_id, "brief_max_concepts", 3))
     model = setting(session, agent_id, "draft_model", "claude-sonnet-4-6")
     prod_alias = setting(session, agent_id, "prod_alias")
@@ -263,7 +263,7 @@ def describe(session, fqn):
     return {k.lower(): v for k, v in r.items()}
 
 def run(session, agent_id, variant_id):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     v = session.sql("SELECT * FROM {{fw}}.VARIANTS WHERE AGENT_ID = ? AND VARIANT_ID = ?", params=[agent_id, variant_id]).collect()
     if not v:
         return {"ok": False, "error": "unknown variant"}
@@ -357,7 +357,7 @@ def setting(session, a, k, d=None):
     return d if v is None else v
 
 def run(session, agent_id, alias, dataset_version, variant_id, custom_metrics=None):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     if not re.match(r"^[A-Za-z0-9_$]+$", alias or ""):
         return {"ok": False, "error": "bad alias"}
     if not re.match(r"^[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+\.[A-Za-z0-9_$]+$", agent_id or ""):
@@ -424,7 +424,7 @@ def as_obj(v):
     return json.loads(v) if isinstance(v, str) else v
 
 def run(session, agent_id, max_variants):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     rows = session.sql("""SELECT VARIANT_ID FROM {{fw}}.VARIANTS WHERE AGENT_ID = ? AND STATUS IN ('drafted', 'version_created')
                           ORDER BY CREATED_AT LIMIT ?""", params=[agent_id, int(max_variants)]).collect()
     out = []
@@ -467,7 +467,7 @@ def setting(session, a, k, d=None):
     return d if v is None else v
 
 def run(session, agent_id):
-    session.sql("USE DATABASE {{db}}").collect()
+    session.sql("USE SCHEMA {{db}}.{{fw}}").collect()
     statuses = {}
     for r in session.sql("SELECT RUN_NAME, CONFIG:config_path::STRING FROM {{fw}}.RUNS WHERE AGENT_ID = ? AND STATUS = 'STARTED'",
                          params=[agent_id]).collect():

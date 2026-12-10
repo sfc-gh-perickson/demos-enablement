@@ -150,11 +150,14 @@ never the database or the agent; `--agent <fqn>` removes one agent's rows instea
 Everything else (the flywheel schema, judges, eval set, schedule) is created by the flywheel; the agent's database must exist. Agent
 observability and existing Cortex evaluation runs are used when present; neither is required to start.
 
-1. **Account setup (once, as ACCOUNTADMIN).** Fill in the placeholders in `scripts/setup_account.sql` and run it. It creates
-   `<DB>_FLYWHEEL_ADMIN` (app, deploy, loop) and `<DB>_FLYWHEEL_READER` (SELECT only, for Cortex Code and SQL drafting),
+1. **Account setup (once, as ACCOUNTADMIN).** Generate the setup script with
+   `FLYWHEEL_ROLE=SYSADMIN python3 scripts/deploy.py --emit-setup setup.sql [--experiments]` (it fills in
+   `scripts/setup_account.sql` from `config/env.yaml` and the agents) and run it. It creates
+   `<DB>_FLYWHEEL_ADMIN` (owns and runs the app, deploy, loop; deploy the app as this role), `<DB>_FLYWHEEL_READER`
+   (SELECT only, for Cortex Code and SQL drafting) and `<DB>_FLYWHEEL_USER` (opens the app),
    creates the flywheel schema, and grants `USAGE, CREATE SCHEMA` on the database, a warehouse, `EXECUTE TASK` and
    unredacted AI observability read (account level), `SNOWFLAKE.CORTEX_USER`, `USAGE`/`MONITOR` on all and future
-   agents in the agent schema (`MODIFY`, commented out, is needed only for experiments), and `SELECT` on the semantic
+   agents in the agent schema (`MODIFY`, added only with `--experiments`, is needed only for experiments), and `SELECT` on the semantic
    views and tables. Optional: `IMPORTED PRIVILEGES` on the `SNOWFLAKE` database fills the cost columns
    (`ACCOUNT_USAGE.CORTEX_AGENT_USAGE_HISTORY`, read by `09_facts`); the script doesn't grant it.
 2. **Configure.** `cp config/env.example.yaml config/env.yaml` and set `connection`, `role: <DB>_FLYWHEEL_ADMIN`, `warehouse`,

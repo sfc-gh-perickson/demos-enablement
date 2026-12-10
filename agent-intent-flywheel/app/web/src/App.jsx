@@ -132,6 +132,7 @@ export default function App() {
   const [page, setPage] = useState(() => { const h = window.location.hash.slice(1); return MOVED[h] || h || 'how' })
   const [epoch, setEpoch] = useState(0)
   const ov = useApi('/overview', [epoch])
+  const inst = useApi('/install')
   const agents = useApi('/agents', [epoch])
   const rq = useApi('/review-queue', [epoch, page])
   const go = (id) => { setPage(id); window.location.hash = id; window.scrollTo(0, 0) }
@@ -175,7 +176,11 @@ export default function App() {
       </aside>
       {newBuild && <div className="build-banner">A new version of the app is available.
         <button className="btn sm primary" onClick={() => window.location.reload()}>Reload</button></div>}
-      <main className="main">{ov.data?.scope && ov.data.scope.scope !== 'all' && (
+      <main className="main">{inst.data?.redacted && (
+        <div className="scope-banner small"><b>Question and answer text is hidden from this app.</b> Role {inst.data.role} can read
+          the traces but not their content, so pages that list questions stay empty. As ACCOUNTADMIN run{' '}
+          <code>GRANT READ UNREDACTED AI OBSERVABILITY EVENTS TABLE ON ACCOUNT TO ROLE {inst.data.role}</code>, then reload.</div>)}
+        {ov.data?.scope && ov.data.scope.scope !== 'all' && (
         <div className="scope-banner small">Analysing <b>{SCOPE_LABEL[ov.data.scope.scope]}</b>{ov.data.scope.since ? ` since ${String(ov.data.scope.since).slice(0, 10)}` : ''}:
           production traces are excluded, and pages that normally show production show these runs instead.</div>)}{agents.data && !agents.data.agents?.length
         ? <div className="card" style={{ maxWidth: 640 }}><h3>Welcome to Agent Flywheel</h3><p className="small">Add a Cortex Agent to start: the panel on the right checks what this account allows and sets everything up.</p></div>
